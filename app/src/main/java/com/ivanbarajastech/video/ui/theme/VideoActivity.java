@@ -14,6 +14,7 @@ import android.widget.MediaController;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
@@ -54,25 +55,39 @@ public class VideoActivity extends AppCompatActivity {
     private PlayerView playerView;
     private final FirebaseStorage storage = FirebaseStorage.getInstance();
     private static final String TAG = "VideoActivity";
-    private final String baseUrl = "http://192.168.0.3:8080/";
+
+
+    private String ip="192.168.0.100";
+
+
+    //private final String baseUrl = "http://"+ip+":8080/Fit/";
+   //private final String baseUrl = "http://"+ip+":8080/AestheticFood/";
+    private final String baseUrl = "http://"+ip+":8080/Perfectbody/";
 
 
     private Handler handler = new Handler();
-    private final int intervalo = 10000; // 2 minutos
+    private final int intervalo = 10000;
 
     private Random random = new Random();
     private int numPantalla;
 
 
-    private int numeroPantalla=1;
+    private int numeroPantalla=3;
 
     private Runnable cambiarPantalla = new Runnable() {
         @Override
         public void run() {
-            numPantalla = random.nextInt(15) + 1;
+            numPantalla = random.nextInt(12) + 1;
             System.out.println("Nuevo valor: " + numPantalla);
             actualizarValor(VideoActivity.this, "pantalla", String.valueOf(numPantalla));
-            handler.postDelayed(this, 30000); // Repetir cada 30 seg
+            if (numeroPantalla==12){
+                handler.postDelayed(this, 300000);
+
+            }else{
+                handler.postDelayed(this, 30000); // Repetir cada 30 seg
+            }
+
+
         }
     };
 
@@ -80,10 +95,10 @@ public class VideoActivity extends AppCompatActivity {
         @Override
         public void run() {
             verificarPantallaYControlarSonido(getApplicationContext());
+
             handler.postDelayed(this, intervalo); // vuelve a ejecutar después de 2 min
         }
     };
-
 
 
     @Override
@@ -104,24 +119,21 @@ public class VideoActivity extends AppCompatActivity {
         handler.post(cambiarPantalla);
         handler.post(verificarRunnable);
 
-        // Comienza con intento de reproducir desde Firebase
-        //reproducirVideoDesdeFirebase();
-        //reproducirVideoDesdeFirebase();
-        //reproducirVideoLocal();
-        //reproducirVideoDesdeRed();
+
 
 
 
 
         buscarYReproducirVideoAleatorio(baseUrl);
-        //actualizarValor(VideoActivity.this, "clave_wifi", "12345678");
+
 
 
     }
 
 
     private void verificarPantallaYControlarSonido(Context context) {
-        String url = "http://192.168.0.3/get_pantalla.php";
+        String url = "http://"+ip+"/get_pantalla.php";
+
         Log.d("PantallaCheck", "Iniciando petición a: " + url);
 
         RequestQueue queue = Volley.newRequestQueue(context);
@@ -137,7 +149,10 @@ public class VideoActivity extends AppCompatActivity {
                         if (valor != null && Integer.parseInt(valor) == numeroPantalla) {
                             Log.d("PantallaCheck", "Coincide con pantalla: " + numeroPantalla);
                             activarSonido(context);
-                        } else {
+                        } else if (valor != null && Integer.parseInt(valor) == 12){
+                            activarSonido(context);
+
+                        }else {
                             Log.d("PantallaCheck", "No coincide. Se silencia.");
                             silenciarSonido(context);
                         }
@@ -174,11 +189,17 @@ public class VideoActivity extends AppCompatActivity {
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0); // 0 = sin mostrar UI
         }
     }
-
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        handler.removeCallbacks(cambiarPantalla);
+        handler.removeCallbacks(verificarRunnable);
+        if (player != null) player.release();
+    }
     private void buscarYReproducirVideoAleatorio(String baseUrl) {
         new Thread(() -> {
             try {
-                Document doc = Jsoup.connect(baseUrl).get();
+                Document doc = Jsoup.connect(baseUrl).timeout(5000).get();
                 Elements links = doc.select("a[href$=.mp4]");
 
                 List<String> videoUrls = new ArrayList<>();
@@ -196,22 +217,25 @@ public class VideoActivity extends AppCompatActivity {
 
                     runOnUiThread(() -> playVideo(randomVideo));
                 } else {
-                    runOnUiThread(() ->
-                            Toast.makeText(this, "No se encontraron videos .mp4", Toast.LENGTH_LONG).show()
-                    );
+                    runOnUiThread(() -> {
+                        Toast.makeText(this, "No se encontraron videos .mp4", Toast.LENGTH_LONG).show();
+                        handler.postDelayed(() -> buscarYReproducirVideoAleatorio(baseUrl), 10000);
+                    });
+
                 }
 
             } catch (Exception e) {
                 e.printStackTrace();
-                runOnUiThread(() ->
-                        Toast.makeText(this, "Error al cargar videos", Toast.LENGTH_LONG).show()
-                );
+                runOnUiThread(() -> {
+                    Toast.makeText(this, "Error al cargar videos. Reintentando...", Toast.LENGTH_SHORT).show();
+                    handler.postDelayed(() -> buscarYReproducirVideoAleatorio(baseUrl), 10000);
+                });
             }
         }).start();
     }
 
     public void actualizarValor(Context context, String tipo, String valor) {
-        String url = "http://192.168.0.3/update_acceso.php";// Cambia la IP y ruta si es necesario
+        String url = "http://"+ip+"/update_acceso.php";// Cambia la IP y ruta si es necesario
 
         RequestQueue queue = Volley.newRequestQueue(context);
 
@@ -243,37 +267,9 @@ public class VideoActivity extends AppCompatActivity {
     }
 
 
-    private void reproducirVideoDesdeFirebase() {
-        StorageReference listaRef = storage.getReference().child("videos");
-        listaRef.listAll().addOnSuccessListener(listResult -> {
-            List<StorageReference> items = listResult.getItems();
-            if (!items.isEmpty()) {
-                Collections.shuffle(items);
-                StorageReference videoRef = items.get(0);
-                videoRef.getDownloadUrl().addOnSuccessListener(this::iniciarReproduccion)
-                        .addOnFailureListener(error -> {
-                            Log.e(TAG, "Error al obtener URL de video", error);
-                            buscarYReproducirVideoAleatorio(baseUrl);
-                        });
-            } else {
-                Log.w(TAG, "No hay videos en Firebase");
-                buscarYReproducirVideoAleatorio(baseUrl);
-            }
-        }).addOnFailureListener(e -> {
-            Log.e(TAG, "Error al listar archivos en Firebase", e);
-            buscarYReproducirVideoAleatorio(baseUrl);
-        });
-    }
 
-    private void reproducirVideoLocal() {
-        List<File> videosLocales = buscarVideosEnUsb();
-        if (!videosLocales.isEmpty()) {
-            File video = videosLocales.get(new Random().nextInt(videosLocales.size()));
-            iniciarReproduccion(Uri.fromFile(video));
-        } else {
-            Log.e(TAG, "No se encontraron videos locales.");
-        }
-    }
+
+
 
     private void playVideo(String videoUrl) {
         if (player != null) {
@@ -292,10 +288,17 @@ public class VideoActivity extends AppCompatActivity {
             @Override
             public void onPlaybackStateChanged(int state) {
                 if (state == Player.STATE_ENDED) {
-                    Log.i(TAG, "Video finalizado. Reproduciendo otro...");
                     buscarYReproducirVideoAleatorio(baseUrl);
                 }
             }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                Log.e(TAG, "Error de reproducción: " + error.getMessage());
+                // Evita reproducir el mismo video defectuoso
+                handler.postDelayed(() -> buscarYReproducirVideoAleatorio(baseUrl), 5000);
+            }
+
         });
     }
 
@@ -304,56 +307,11 @@ public class VideoActivity extends AppCompatActivity {
     protected void onStop() {
         super.onStop();
         if (player != null) {
-            player.release();
+            player.pause();
         }
     }
-    private void reproducirVideoDesdeRed() {
-        String baseUrl = "http://192.168.0.3:8080/";
 
-        new Thread(() -> {
-            try {
-                Log.d("VIDEO_DEBUG", "Conectando a: " + baseUrl);
 
-                Connection connection = Jsoup.connect(baseUrl)
-                        .userAgent("Mozilla/5.0")
-                        .timeout(5000);
-
-                Document doc = connection.get();
-                Log.d("VIDEO_DEBUG", "Documento HTML descargado correctamente");
-
-                Elements links = doc.select("a[href$=.mp4]");
-                List<String> listaVideos = new ArrayList<>();
-
-                for (Element link : links) {
-                    String videoUrl = link.absUrl("href");
-                    Log.d("VIDEO_DEBUG", "Encontrado: " + videoUrl);
-
-                    if (videoUrl.startsWith("http")) {
-                        listaVideos.add(videoUrl);
-                    }
-                }
-
-                Log.d("VIDEO_DEBUG", "Total de videos encontrados: " + listaVideos.size());
-
-                if (!listaVideos.isEmpty()) {
-                    String videoUrl = listaVideos.get(new Random().nextInt(listaVideos.size()));
-                    Log.d("VIDEO_DEBUG", "Seleccionado para reproducir: " + videoUrl);
-
-                    runOnUiThread(() -> {
-                        Toast.makeText(this, "Reproduciendo: " + videoUrl, Toast.LENGTH_SHORT).show();
-                        iniciarReproduccion(Uri.parse(videoUrl));
-                    });
-                } else {
-                    Log.d("VIDEO_DEBUG", "No se encontraron archivos .mp4 en el servidor");
-                    runOnUiThread(() -> Toast.makeText(this, "No se encontraron videos .mp4", Toast.LENGTH_LONG).show());
-                }
-
-            } catch (Exception e) {
-                Log.e("VIDEO_DEBUG", "Error accediendo al servidor", e);
-                runOnUiThread(() -> Toast.makeText(this, "Error: " + e.getMessage(), Toast.LENGTH_LONG).show());
-            }
-        }).start();
-    }
 
 
 
@@ -408,12 +366,5 @@ public class VideoActivity extends AppCompatActivity {
     }
 
 
-    private void iniciarReproduccion(Uri uri) {
-        videoView.setVideoURI(uri);
-        videoView.setOnCompletionListener(mp -> {
-            Log.i(TAG, "Video finalizado. Reproduciendo siguiente...");
-            reproducirVideoLocal();  // puedes cambiar a reproducirVideoDesdeFirebase() si prefieres seguir online
-        });
-        videoView.start();
-    }
+
 }
