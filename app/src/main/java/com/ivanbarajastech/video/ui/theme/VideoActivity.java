@@ -62,11 +62,11 @@ import java.util.List;
 import java.util.Random;
 
 /**
- * VideoActivity:
- * - Reproduce videos .mp4 de un directorio HTTP en modo kiosco (sin controles).
- * - Detecta automáticamente la IP del servidor en el rango 192.168.0.1-100.
- * - Si no encuentra, permite ingresar la IP manualmente por diálogo.
- * - Controla el audio según "pantalla activa" vía HTTP.
+ * - Reproduce .mp4 desde HTTP (modo kiosco).
+ * - Descubre servidor en LAN; permite IP manual.
+ * - Audio: pantalla activa o modo TODOS (v==9) con progresión 2 min + fade-in.
+ * - Al terminar los 2 min: auto-salida de TODOS, reanuda cambiador 30s, Pantalla 1 fuerza cambio post-9,
+ *   e inmunidad a 9 por 10s para evitar re-entrada inmediata.
  */
 public class VideoActivity extends AppCompatActivity {
 
@@ -79,57 +79,97 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Subred / server ----
     private static final String SUBRED = "192.168.0.";
     private static final int PUERTO = 8080;
-    //private static final String PATH_VIDEOS = "/Perfectbody/"; // ruta de la carpeta donde están los .mp4
-
-
-
-    //private static final String PATH_VIDEOS = "/Apartheidfood/";
-    //private static final String PATH_VIDEOS = "/Atentados de falsa bandera/";
-    //private static final String PATH_VIDEOS = "/Badboys/";
-    //private static final String PATH_VIDEOS = "/Banquetesvsbasuras/";
     private static final String PATH_VIDEOS = "/Beauty/";
-    //private static final String PATH_VIDEOS = "/Beauty for beauties/";
 
-    // IP actual (solo host), por defecto la que tenías:
+    // IP y base URL
     private String ip = "192.168.0.101";
-    // URL base actual (incluye host:puerto y path de videos)
     private String baseUrl = "http://" + SUBRED + "101:" + PUERTO + PATH_VIDEOS;
 
-    // ---- Handlers / timers ----
+    // ---- Timers / polling ----
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final int intervaloMs = 10_000;
 
     // ---- Pantallas / sonido ----
     private final Random random = new Random();
     private int numPantalla;
+    // Número de ESTA pantalla (1..9)
     private final int numeroPantalla = 6;
 
-    // ---- Estado ----
+    // ---- Estado de ciclo de vida ----
     private volatile boolean destroyed = false;
-    private volatile boolean started = false; // para no arrancar dos veces handlers/playback
+    private volatile boolean started = false;
 
+    // ---- Polling y modo "todos" ----
+    private static final int POLL_MS = 3_000;           // get_pantalla cada 3 s
+    private static final int TOTAL_SCREENS = 9;         // total pantallas
+    private static final int ALL_ON_TOTAL_MS = 120_000; // 2 min progresivo
+    private static final int FADE_DURATION_MS = 10_000; // 10 s fade
+    private static final int FADE_STEP_MS = 500;        // paso de fade
+
+    private boolean allModeArmed = false;
+    private boolean allModeRunning = false;
+    private Runnable allModeStartRunnable = null;
+    private Runnable fadeRunnable = null;
+
+    // Auto-salida del modo TODOS tras 2 min
+    private Runnable allModeAutoExitRunnable = null;
+
+    // Anti-reentrada a 9 tras auto-salida
+    private static final int NINE_IMMUNITY_MS = 10_000; // 10s de inmunidad
+    private long ignoreNineUntilMs = 0L;
+
+    // Recordatorio del último valor del server (informativo)
+    private int lastServerPantalla = -1;
+
+    // Control del cambiador local (30 s)
+    private boolean screenChangerPaused = false;  // true cuando v == 9
+    private boolean screenChangerRunning = false; // si el runnable está programado
+
+    // ---- Simulador/cambiador de pantalla cada 30 s ----
     private final Runnable cambiarPantalla = new Runnable() {
         @Override
         public void run() {
-            if (destroyed) return;
-            numPantalla = random.nextInt(12) + 1;
-            Log.d(TAG, "Nuevo valor pantalla: " + numPantalla);
+            if (destroyed || screenChangerPaused) {
+                screenChangerRunning = false;
+                return;
+            }
+            screenChangerRunning = true;
+
+            numPantalla = random.nextInt(TOTAL_SCREENS) + 1; // aleatorio 1..9
+            if (numPantalla == 9) numPantalla = 1; // evita 9 en modo normal
+            Log.d(TAG, "Nuevo valor pantalla (local/random): " + numPantalla);
             actualizarValor(VideoActivity.this, "pantalla", String.valueOf(numPantalla));
 
-            if (numeroPantalla == 12) {
-                handler.postDelayed(this, 300_000); // 5 min
-            } else {
-                handler.postDelayed(this, 30_000);  // 30 seg
-            }
+            long delay = (numeroPantalla == 9) ? 300_000L : 30_000L; // tu lógica original
+            handler.postDelayed(this, delay);
         }
     };
+
+    private void pauseScreenChanger() {
+        if (!screenChangerPaused) {
+            Log.i(TAG, "Pausando cambiador local (v == 9)");
+            screenChangerPaused = true;
+            handler.removeCallbacks(cambiarPantalla);
+            screenChangerRunning = false;
+        }
+    }
+
+    private void resumeScreenChanger() {
+        if (screenChangerPaused) {
+            Log.i(TAG, "Reanudando cambiador local (v != 9)");
+            screenChangerPaused = false;
+            if (!screenChangerRunning && !destroyed) {
+                screenChangerRunning = true;
+                handler.postDelayed(cambiarPantalla, 30_000L);
+            }
+        }
+    }
 
     private final Runnable verificarRunnable = new Runnable() {
         @Override
         public void run() {
             if (destroyed) return;
             verificarPantallaYControlarSonido(getApplicationContext());
-            handler.postDelayed(this, intervaloMs); // cada 10 seg
+            handler.postDelayed(this, POLL_MS);
         }
     };
 
@@ -142,44 +182,35 @@ public class VideoActivity extends AppCompatActivity {
         connectToWifiIfNotConnected();
         playerView = findViewById(R.id.playerView);
 
-        // ---- SIN CONTROLES (video puro) ----
+        // Modo kiosco
         playerView.setUseController(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
         playerView.setKeepScreenOn(true);
-        // consumir toques para que jamás muestre UI
         playerView.setOnTouchListener((v, e) -> true);
-
         enableImmersiveMode();
 
-        // 1) Intentar con la IP por defecto (192.168.0.101)
-        // 2) Si no responde, escanear 192.168.0.1..100
-        // 3) Si tampoco, pedir IP manual
         ensureBaseUrlThenStart();
     }
 
-    // ---- Flujo de arranque seguro ----
     private void ensureBaseUrlThenStart() {
         new Thread(() -> {
             if (destroyed) return;
 
-            // Paso 1: probar la actual (por defecto 192.168.0.101)
             if (checkUrlReachable(baseUrl, 2000)) {
-                Log.i(TAG, "Servidor encontrado en IP por defecto: " + ip + " -> " + baseUrl);
+                Log.i(TAG, "Servidor en IP por defecto: " + ip);
                 runOnUiThread(this::startHandlersAndPlaybackOnce);
                 return;
             }
 
-            // Paso 2: escanear 1..100
             String foundIp = scanForServer(1, 100, 1200);
             if (foundIp != null) {
-                ip = foundIp; // solo host
+                ip = foundIp;
                 baseUrl = "http://" + ip + ":" + PUERTO + PATH_VIDEOS;
-                Log.i(TAG, "Servidor detectado automáticamente: " + ip + " -> " + baseUrl);
+                Log.i(TAG, "Servidor detectado automáticamente: " + ip);
                 runOnUiThread(this::startHandlersAndPlaybackOnce);
                 return;
             }
 
-            // Paso 3: pedir IP manual
             runOnUiThread(this::showManualIpDialog);
         }).start();
     }
@@ -187,12 +218,15 @@ public class VideoActivity extends AppCompatActivity {
     private void startHandlersAndPlaybackOnce() {
         if (started || destroyed) return;
         started = true;
+
+        // Activo por requerimiento (cada 30 s), pero se pausa con v == 9
         handler.post(cambiarPantalla);
+
         handler.post(verificarRunnable);
         buscarYReproducirVideoAleatorio(baseUrl);
     }
 
-    // ---- Modo inmersivo (oculta status/navigation bars) ----
+    // Inmersivo
     private void enableImmersiveMode() {
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         WindowInsetsControllerCompat insets =
@@ -210,13 +244,13 @@ public class VideoActivity extends AppCompatActivity {
         if (hasFocus) enableImmersiveMode();
     }
 
-    // ---- Chequeo de disponibilidad de URL ----
+    // Networking helpers
     private boolean checkUrlReachable(String url, int timeoutMs) {
         HttpURLConnection conn = null;
         try {
             URL u = new URL(url);
             conn = (HttpURLConnection) u.openConnection();
-            conn.setRequestMethod("GET"); // HEAD podría bastar, pero algunos servidores no lo soportan bien
+            conn.setRequestMethod("GET");
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
             conn.setInstanceFollowRedirects(true);
@@ -232,10 +266,10 @@ public class VideoActivity extends AppCompatActivity {
     @SuppressLint("MissingPermission")
     private void connectToWifiIfNotConnected() {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        NetworkInfo activeNetwork = cm.getActiveNetworkInfo();
+        NetworkInfo an = cm.getActiveNetworkInfo();
 
-        if (activeNetwork != null && activeNetwork.isConnected() && activeNetwork.getType() == ConnectivityManager.TYPE_WIFI) {
-            Log.i(TAG, "Ya está conectado a Wi-Fi");
+        if (an != null && an.isConnected() && an.getType() == ConnectivityManager.TYPE_WIFI) {
+            Log.i(TAG, "Wi-Fi OK");
             return;
         }
 
@@ -260,9 +294,7 @@ public class VideoActivity extends AppCompatActivity {
             });
         } else {
             WifiManager wifiManager = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            if (!wifiManager.isWifiEnabled()) {
-                wifiManager.setWifiEnabled(true);
-            }
+            if (!wifiManager.isWifiEnabled()) wifiManager.setWifiEnabled(true);
             WifiConfiguration wifiConfig = new WifiConfiguration();
             wifiConfig.SSID = String.format("\"%s\"", "Ned");
             wifiConfig.preSharedKey = String.format("\"%s\"", "Flanders");
@@ -275,8 +307,6 @@ public class VideoActivity extends AppCompatActivity {
         }
     }
 
-
-    // Escanea SUBRED.1..max (incluye)
     private String scanForServer(int start, int end, int timeoutMsPerHost) {
         for (int i = start; i <= end && !destroyed; i++) {
             String host = SUBRED + i;
@@ -288,7 +318,6 @@ public class VideoActivity extends AppCompatActivity {
         return null;
     }
 
-    // ---- Diálogo para IP manual ----
     private void showManualIpDialog() {
         if (destroyed) return;
 
@@ -360,11 +389,9 @@ public class VideoActivity extends AppCompatActivity {
         dialog.show();
     }
 
-    // ---- Control de sonido por “pantalla activa” ----
+    // ---- Control de sonido por “pantalla activa” + MODO TODOS ----
     private void verificarPantallaYControlarSonido(Context context) {
-        // NOTA: según tu código original, estos endpoints NO usan puerto.
-        // Si en tu entorno SÍ usan puerto, cambia a "http://" + ip + ":" + PUERTO + "/get_pantalla.php"
-        String url = "http://" + ip + "/get_pantalla.php";
+        String url = "http://" + ip + "/get_pantalla.php"; // agrega :PUERTO si aplica
         Log.d("PantallaCheck", "GET: " + url);
 
         RequestQueue queue = Volley.newRequestQueue(context);
@@ -378,16 +405,70 @@ public class VideoActivity extends AppCompatActivity {
                         String valor = json.optString("valor", null);
                         Log.d("PantallaCheck", "Valor recibido: " + valor);
 
-                        if (valor != null) {
-                            int v = Integer.parseInt(valor);
-                            if (v == numeroPantalla || v == 12) {
-                                activarSonido(context);
-                            } else {
-                                silenciarSonido(context);
+                        if (valor == null) {
+                            lastServerPantalla = -1;
+                            cancelAllMode();
+                            cancelAllModeAutoExit();
+                            resumeScreenChanger();
+                            silenciarSonido(context);
+                            return;
+                        }
+
+                        int v = Integer.parseInt(valor);
+                        lastServerPantalla = v;
+
+                        // ¿Estamos en inmunidad post-9?
+                        boolean nineImmune = (System.currentTimeMillis() < ignoreNineUntilMs);
+
+                        if (v == 9 && !nineImmune) {
+                            // --- MODO TODOS normal ---
+                            pauseScreenChanger();
+
+                            if (!allModeArmed && !allModeRunning) {
+                                armAllMode(context);
                             }
+
+                            // Programa (una sola vez) la auto-salida tras 2 minutos
+                            if (allModeAutoExitRunnable == null) {
+                                allModeAutoExitRunnable = () -> {
+                                    if (destroyed) return;
+                                    Log.i(TAG, "Auto-salida de modo TODOS tras 2 minutos");
+
+                                    // 1) Evitar re-entrar a 9 durante unos segundos
+                                    ignoreNineUntilMs = System.currentTimeMillis() + NINE_IMMUNITY_MS;
+
+                                    // 2) Salir de modo todos y reanudar cambiador 30s
+                                    cancelAllMode();
+                                    resumeScreenChanger();
+
+                                    // 3) Forzar un valor inicial post-9 (solo pantalla 1)
+                                    if (numeroPantalla == 1) {
+                                        int next = random.nextInt(TOTAL_SCREENS) + 1;
+                                        if (next == 9) next = 1;
+                                        Log.i(TAG, "Pantalla 1 fuerza cambio post-9 a: " + next);
+                                        actualizarValor(VideoActivity.this, "pantalla", String.valueOf(next));
+                                    }
+                                    allModeAutoExitRunnable = null;
+                                };
+                                handler.postDelayed(allModeAutoExitRunnable, ALL_ON_TOTAL_MS);
+                            }
+                            return;
+                        }
+
+                        // --- Cualquier valor distinto de 9, o 9 pero en inmunidad ---
+                        if (allModeArmed || allModeRunning) {
+                            cancelAllMode();
+                        }
+                        cancelAllModeAutoExit();
+                        resumeScreenChanger();
+
+                        // Modo individual
+                        if (v == numeroPantalla) {
+                            activarSonido(context);
                         } else {
                             silenciarSonido(context);
                         }
+
                     } catch (Exception e) {
                         Log.e("PantallaCheck", "Error JSON: " + e.getMessage(), e);
                     }
@@ -396,21 +477,104 @@ public class VideoActivity extends AppCompatActivity {
         queue.add(request);
     }
 
+    // Programa el encendido progresivo (según numeroPantalla) y fade-in local
+    private void armAllMode(Context context) {
+        allModeArmed = true;
+        allModeRunning = false;
+
+        int order = Math.max(1, Math.min(numeroPantalla, TOTAL_SCREENS));
+        long offsetMs = Math.round((order - 1) * (ALL_ON_TOTAL_MS / (double) TOTAL_SCREENS));
+
+        Log.i(TAG, "Armando modo TODOS. numeroPantalla=" + numeroPantalla +
+                " offsetMs=" + offsetMs + "ms");
+
+        // Asegurar silenciado antes del fade
+        silenciarSonido(context);
+
+        allModeStartRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed) return;
+                allModeRunning = true;
+                Log.i(TAG, "Iniciando FADE modo TODOS en pantalla " + numeroPantalla);
+                startFadeToHalfVolume(context, FADE_DURATION_MS, FADE_STEP_MS);
+            }
+        };
+        handler.postDelayed(allModeStartRunnable, offsetMs);
+    }
+
+    private void cancelAllMode() {
+        if (allModeStartRunnable != null) {
+            handler.removeCallbacks(allModeStartRunnable);
+            allModeStartRunnable = null;
+        }
+        if (fadeRunnable != null) {
+            handler.removeCallbacks(fadeRunnable);
+            fadeRunnable = null;
+        }
+        allModeArmed = false;
+        allModeRunning = false;
+    }
+
+    private void cancelAllModeAutoExit() {
+        if (allModeAutoExitRunnable != null) {
+            handler.removeCallbacks(allModeAutoExitRunnable);
+            allModeAutoExitRunnable = null;
+        }
+    }
+
+    private void startFadeToHalfVolume(Context context, int durationMs, int stepMs) {
+        AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return;
+
+        final int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        final int target = Math.max(1, max / 2); // volumen destino (mitad)
+        final int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+
+        final int steps = Math.max(1, durationMs / stepMs);
+        final float delta = (target - current) / (float) steps;
+
+        final long[] i = {0};
+        fadeRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed) return;
+
+                int newVol = Math.round(current + (i[0] + 1) * delta);
+                newVol = Math.max(0, Math.min(max, newVol));
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0);
+
+                i[0]++;
+                if (i[0] < steps) {
+                    handler.postDelayed(this, stepMs);
+                } else {
+                    fadeRunnable = null;
+                    Log.i(TAG, "Fade completo. Volumen=" + am.getStreamVolume(AudioManager.STREAM_MUSIC));
+                }
+            }
+        };
+
+        handler.post(fadeRunnable);
+    }
+
     private void activarSonido(Context context) {
-        Log.d("AUDIO_CONTROL", "Activando sonido...");
-        AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-        if (audioManager != null) {
-            audioManager.setRingerMode(AudioManager.RINGER_MODE_NORMAL);
-            int volumen = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) / 2;
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, volumen, 0);
+        Log.d("AUDIO_CONTROL", "Activando sonido (mitad)...");
+        AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (am != null) {
+            if (fadeRunnable != null) handler.removeCallbacks(fadeRunnable);
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int vol = Math.max(1, max / 2);
+            am.setRingerMode(AudioManager.RINGER_MODE_NORMAL);
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, vol, 0);
         }
     }
 
     private void silenciarSonido(Context context) {
         Log.d("AUDIO_CONTROL", "Silenciando sonido...");
-        AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-        if (audioManager != null) {
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
+        AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (am != null) {
+            if (fadeRunnable != null) handler.removeCallbacks(fadeRunnable);
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
         }
     }
 
@@ -454,8 +618,7 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     public void actualizarValor(Context context, String tipo, String valor) {
-        // igual que arriba: cambia si tu endpoint usa puerto
-        String url = "http://" + ip + "/update_acceso.php";
+        String url = "http://" + ip + "/update_acceso.php"; // agrega :PUERTO si aplica
 
         RequestQueue queue = Volley.newRequestQueue(context);
         JSONObject jsonBody = new JSONObject();
@@ -518,13 +681,16 @@ public class VideoActivity extends AppCompatActivity {
         destroyed = true;
         handler.removeCallbacks(cambiarPantalla);
         handler.removeCallbacks(verificarRunnable);
+        if (allModeStartRunnable != null) handler.removeCallbacks(allModeStartRunnable);
+        if (fadeRunnable != null) handler.removeCallbacks(fadeRunnable);
+        if (allModeAutoExitRunnable != null) handler.removeCallbacks(allModeAutoExitRunnable);
         if (player != null) {
             player.release();
             player = null;
         }
     }
 
-    // ---- Búsqueda de videos en USB (si la necesitas) ----
+    // ---- Búsqueda de videos en USB (opcional) ----
     private List<File> buscarVideosEnUsb() {
         List<File> archivosVideo = new ArrayList<>();
         File storageRoot = new File("/storage");
