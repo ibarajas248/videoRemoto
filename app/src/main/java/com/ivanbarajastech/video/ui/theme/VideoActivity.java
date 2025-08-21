@@ -54,6 +54,8 @@ import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
@@ -62,11 +64,12 @@ import java.util.List;
 import java.util.Random;
 
 /**
- * - Reproduce .mp4 desde HTTP (modo kiosco).
+ * - Reproduce .mp4 desde almacenamiento local (descargados previamente).
  * - Descubre servidor en LAN; permite IP manual.
  * - Audio: pantalla activa o modo TODOS (v==9) con progresión 2 min + fade-in.
  * - Al terminar los 2 min: auto-salida de TODOS, reanuda cambiador 30s, Pantalla 1 fuerza cambio post-9,
  *   e inmunidad a 9 por 10s para evitar re-entrada inmediata.
+ * - Mantiene búsqueda USB opcional.
  */
 public class VideoActivity extends AppCompatActivity {
 
@@ -173,6 +176,12 @@ public class VideoActivity extends AppCompatActivity {
         }
     };
 
+    // ======== NUEVO: Descarga local y reproducción desde disco ========
+    private File videosDir;                       // carpeta local
+    private final List<File> videosLocales = new ArrayList<>();
+    private int idxLocal = 0;
+    private volatile boolean descargasEnCurso = false;
+
     @OptIn(markerClass = UnstableApi.class)
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -206,7 +215,10 @@ public class VideoActivity extends AppCompatActivity {
 
             if (checkUrlReachable(baseUrl, 2000)) {
                 Log.i(TAG, "Servidor en IP por defecto: " + ip);
-                runOnUiThread(this::startHandlersAndPlaybackOnce);
+                runOnUiThread(() -> {
+                    startHandlersAndPlaybackOnce();
+                    iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl); // NUEVO
+                });
                 return;
             }
 
@@ -215,7 +227,10 @@ public class VideoActivity extends AppCompatActivity {
                 ip = foundIp;
                 baseUrl = "http://" + ip + ":" + PUERTO + PATH_VIDEOS;
                 Log.i(TAG, "Servidor detectado automáticamente: " + ip);
-                runOnUiThread(this::startHandlersAndPlaybackOnce);
+                runOnUiThread(() -> {
+                    startHandlersAndPlaybackOnce();
+                    iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl); // NUEVO
+                });
                 return;
             }
 
@@ -230,8 +245,13 @@ public class VideoActivity extends AppCompatActivity {
         // Activo por requerimiento (cada 30 s), pero se pausa con v == 9
         handler.post(cambiarPantalla);
 
-        handler.post(verificarRunnable);
-        buscarYReproducirVideoAleatorio(baseUrl);
+        // Poll de audio/control
+        long jitter = 500L + random.nextInt(2500); // para desfasar equipos
+        handler.postDelayed(verificarRunnable, jitter);
+
+        // IMPORTANTE: ya NO llamamos a buscarYReproducirVideoAleatorio(baseUrl)
+        // La reproducción arrancará cuando haya al menos 1 video local descargado:
+        // iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl) se encarga.
     }
 
     // Inmersivo
@@ -386,11 +406,15 @@ public class VideoActivity extends AppCompatActivity {
                             Toast.makeText(this, "Servidor: " + ip, Toast.LENGTH_SHORT).show();
                             dialog.dismiss();
                             startHandlersAndPlaybackOnce();
+                            iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl); // si usas descarga local
                         } else {
-                            Toast.makeText(this, "No responde: " + url, Toast.LENGTH_SHORT).show();
+                            // ⬇️⬇️ CAMBIO: si la IP manual no responde, intenta reproducir lo local
+                            dialog.dismiss(); // cerramos el diálogo porque ya tomamos una decisión
+                            intentarReproLocalSiHay(); // <-- aquí el fallback local SOLO tras IP manual fallida
                         }
                     });
                 }).start();
+
             });
         });
 
@@ -586,7 +610,8 @@ public class VideoActivity extends AppCompatActivity {
         }
     }
 
-    // ---- Buscar .mp4 y reproducir aleatorio ----
+    // ---- (Conservado) Buscar .mp4 y reproducir aleatorio desde servidor ----
+    // *Lo dejamos por compatibilidad, pero ya NO se usa para no saturar el server.*
     private void buscarYReproducirVideoAleatorio(String baseUrl) {
         new Thread(() -> {
             try {
@@ -657,8 +682,6 @@ public class VideoActivity extends AppCompatActivity {
         player.play();
     }
 
-
-
     @Override
     protected void onStop() {
         super.onStop();
@@ -675,6 +698,7 @@ public class VideoActivity extends AppCompatActivity {
             player.release();
             player = null;
         }
+        destroyed = true;
     }
 
     @Override
@@ -689,7 +713,8 @@ public class VideoActivity extends AppCompatActivity {
                 @Override
                 public void onPlaybackStateChanged(int state) {
                     if (state == Player.STATE_ENDED) {
-                        buscarYReproducirVideoAleatorio(baseUrl);
+                        // Ahora encadenamos desde LOCAL
+                        reproducirSiguienteLocal();
                     }
                 }
 
@@ -697,15 +722,13 @@ public class VideoActivity extends AppCompatActivity {
                 public void onPlayerError(PlaybackException error) {
                     Log.e(TAG, "Error de reproducción: " + error.getMessage());
                     if (!isFinishing()) {
-                        handler.postDelayed(() -> buscarYReproducirVideoAleatorio(baseUrl), 5000);
+                        // Reintenta con el siguiente LOCAL para no tocar servidor
+                        handler.postDelayed(VideoActivity.this::reproducirSiguienteLocal, 2000);
                     }
                 }
             });
         }
     }
-
-
-
 
     // ---- Búsqueda de videos en USB (opcional) ----
     private List<File> buscarVideosEnUsb() {
@@ -750,4 +773,205 @@ public class VideoActivity extends AppCompatActivity {
             }
         }
     }
+
+    // =================== NUEVO: Descarga local + reproducción local ===================
+
+    private void iniciarDescargaDeCarpetaYLuegoReproducir(String baseUrl) {
+        if (descargasEnCurso) return;
+        descargasEnCurso = true;
+
+        // Carpeta privada de la app (no requiere permisos)
+        videosDir = new File(getExternalFilesDir(null), "videos_kiosco");
+        if (!videosDir.exists()) videosDir.mkdirs();
+
+        // Un pequeño jitter para repartir carga inicial entre TVs
+        long jitter = 2000 + random.nextInt(7000);
+        handler.postDelayed(() -> descargarSecuencial(baseUrl), jitter);
+    }
+
+    private void descargarSecuencial(String baseUrl) {
+        new Thread(() -> {
+            try {
+                // 1) Obtener listado de .mp4 UNA sola vez
+                Document doc = Jsoup.connect(baseUrl)
+                        .timeout(8000)
+                        .userAgent("Mozilla/5.0")
+                        .get();
+
+                Elements links = doc.select("a[href$=.mp4]");
+                List<String> urls = new ArrayList<>();
+                for (Element link : links) {
+                    String href = link.attr("href");
+                    if (!href.startsWith("http")) href = baseUrl + href;
+                    urls.add(href);
+                }
+
+                if (urls.isEmpty()) {
+                    Log.w(TAG, "No hay .mp4 en el servidor");
+                    runOnUiThread(() ->
+                            Toast.makeText(this, "No se encontraron videos en el servidor", Toast.LENGTH_LONG).show()
+                    );
+                    descargasEnCurso = false;
+                    return;
+                }
+
+                // 2) Descarga secuencial (no saturar server)
+                int okCount = 0;
+                for (String u : urls) {
+                    if (destroyed) return;
+                    boolean ok = descargarSiNoExiste(u, videosDir);
+                    if (ok) okCount++;
+
+                    // Al tener el primer archivo listo, ya podemos arrancar playback local
+                    if (okCount == 1 && (player != null)) {
+                        runOnUiThread(this::reproducirSiguienteLocal);
+                    }
+                }
+
+                // 3) Construir catálogo local completo
+                refrescarCatalogoLocal();
+
+                if (videosLocales.isEmpty()) {
+                    Log.w(TAG, "Descarga terminada pero no hay archivos locales.");
+                    runOnUiThread(() ->
+                            Toast.makeText(this, "No se logró guardar videos localmente", Toast.LENGTH_LONG).show()
+                    );
+                } else {
+                    runOnUiThread(() -> {
+                        if (player != null) {
+                            // Si no está reproduciendo, arrancamos
+                            if (player.getPlaybackState() == Player.STATE_IDLE) {
+                                reproducirSiguienteLocal();
+                            }
+                        }
+                    });
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Fallo al preparar descargas", e);
+                runOnUiThread(() ->
+                        Toast.makeText(this, "Error preparando descargas. Reintento en 10s...", Toast.LENGTH_SHORT).show()
+                );
+                handler.postDelayed(() -> descargarSecuencial(baseUrl), 10_000);
+            } finally {
+                descargasEnCurso = false;
+            }
+        }).start();
+    }
+
+    private void refrescarCatalogoLocal() {
+        File[] list = videosDir.listFiles(f ->
+                f.isFile() && f.getName().toLowerCase().matches(".*\\.(mp4|mkv|mov|avi)$"));
+        videosLocales.clear();
+        if (list != null) {
+            Collections.addAll(videosLocales, list);
+        }
+        Collections.shuffle(videosLocales);
+        idxLocal = 0;
+    }
+
+    private boolean descargarSiNoExiste(String urlStr, File dir) {
+        HttpURLConnection conn = null;
+        try {
+            String nombre = Uri.parse(urlStr).getLastPathSegment();
+            if (nombre == null || nombre.trim().isEmpty()) {
+                nombre = "video_" + System.currentTimeMillis() + ".mp4";
+            }
+            File destino = new File(dir, nombre);
+
+            if (destino.exists() && destino.length() > 0) {
+                Log.i(TAG, "Existe: " + destino.getName());
+                return true;
+            }
+
+            Log.i(TAG, "Descargando: " + urlStr);
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(30000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "Kiosk/1.0");
+
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(destino)) {
+                    byte[] buf = new byte[8192];
+                    int read;
+                    long total = 0L;
+                    while ((read = in.read(buf)) != -1) {
+                        out.write(buf, 0, read);
+                        total += read;
+                    }
+                    out.flush();
+                    Log.i(TAG, "OK " + destino.getName() + " (" + total + " bytes)");
+                    return true;
+                }
+            } else {
+                Log.w(TAG, "HTTP " + code + " en " + urlStr);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Error descargando " + urlStr, e);
+            // limpia archivo vacío
+            try {
+                String nombre = Uri.parse(urlStr).getLastPathSegment();
+                if (nombre != null) {
+                    File incompleto = new File(dir, nombre);
+                    if (incompleto.exists() && incompleto.length() == 0) {
+                        // borrar si quedó vacío
+                        // si quedó parcialmente >0, podrías conservar para intento de "resume" básico
+                        incompleto.delete();
+                    }
+                }
+            } catch (Exception ignore) { }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return false;
+    }
+
+    private void reproducirSiguienteLocal() {
+        if (player == null) return;
+
+        // si aún no hay catálogo, reintenta luego
+        if (videosLocales.isEmpty()) {
+            refrescarCatalogoLocal();
+            if (videosLocales.isEmpty()) {
+                handler.postDelayed(this::reproducirSiguienteLocal, 2000);
+                return;
+            }
+        }
+
+        if (idxLocal >= videosLocales.size()) {
+            idxLocal = 0;
+            Collections.shuffle(videosLocales);
+        }
+
+        File f = videosLocales.get(idxLocal++);
+        Uri uri = Uri.fromFile(f);
+
+        player.stop();
+        player.setMediaItem(MediaItem.fromUri(uri));
+        player.prepare();
+        player.play();
+    }
+
+    private void intentarReproLocalSiHay() {
+        // Carpeta donde guardas los videos descargados
+        videosDir = new File(getExternalFilesDir(null), "videos_kiosco");
+
+        File[] list = (videosDir != null) ? videosDir.listFiles(
+                f -> f.isFile() && f.getName().toLowerCase().matches(".*\\.(mp4|mkv|mov|avi)$")
+        ) : null;
+
+        if (list != null && list.length > 0) {
+            // Prepara catálogo y arranca handlers si aún no están
+            refrescarCatalogoLocal();
+            startHandlersAndPlaybackOnce();   // no hace nada si ya estaba iniciado
+            reproducirSiguienteLocal();
+
+            Toast.makeText(this, "Sin servidor. Reproduciendo videos guardados.", Toast.LENGTH_LONG).show();
+        } else {
+            Toast.makeText(this, "No se encontró servidor ni videos locales.", Toast.LENGTH_LONG).show();
+        }
+    }
+
 }
