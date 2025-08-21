@@ -79,7 +79,7 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Subred / server ----
     private static final String SUBRED = "192.168.0.";
     private static final int PUERTO = 8080;
-    private static final String PATH_VIDEOS = "/Cuerpopositivo/";
+    private static final String PATH_VIDEOS = "/Beauty/";
 
     // IP y base URL
     private String ip = "192.168.0.101";
@@ -178,6 +178,7 @@ public class VideoActivity extends AppCompatActivity {
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_video2);
+        Thread.setDefaultUncaughtExceptionHandler(new CrashHandler(this));
 
         connectToWifiIfNotConnected();
         playerView = findViewById(R.id.playerView);
@@ -190,6 +191,13 @@ public class VideoActivity extends AppCompatActivity {
         enableImmersiveMode();
 
         ensureBaseUrlThenStart();
+
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (!isFinishing() && (player == null || !player.isPlaying())) {
+                // Si después de 5s no hay reproducción, muestra el diálogo manual
+                showManualIpDialog();
+            }
+        }, 5000);
     }
 
     private void ensureBaseUrlThenStart() {
@@ -528,7 +536,7 @@ public class VideoActivity extends AppCompatActivity {
         if (am == null) return;
 
         final int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-        final int target = Math.max(1, max / 2); // volumen destino (mitad)
+        final int target = Math.max(1, max ); // volumen destino (mitad)
         final int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
 
         final int steps = Math.max(1, durationMs / stepMs);
@@ -640,32 +648,16 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     private void playVideo(String videoUrl) {
-        if (player != null) {
-            player.release();
-        }
-        player = new ExoPlayer.Builder(this).build();
-        playerView.setPlayer(player);
+        if (player == null) return; // ya se crea en onStart()
 
+        player.stop();
         MediaItem mediaItem = MediaItem.fromUri(Uri.parse(videoUrl));
         player.setMediaItem(mediaItem);
         player.prepare();
         player.play();
-
-        player.addListener(new Player.Listener() {
-            @Override
-            public void onPlaybackStateChanged(int state) {
-                if (state == Player.STATE_ENDED) {
-                    buscarYReproducirVideoAleatorio(baseUrl);
-                }
-            }
-
-            @Override
-            public void onPlayerError(PlaybackException error) {
-                Log.e(TAG, "Error de reproducción: " + error.getMessage());
-                handler.postDelayed(() -> buscarYReproducirVideoAleatorio(baseUrl), 5_000);
-            }
-        });
     }
+
+
 
     @Override
     protected void onStop() {
@@ -678,17 +670,42 @@ public class VideoActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        destroyed = true;
-        handler.removeCallbacks(cambiarPantalla);
-        handler.removeCallbacks(verificarRunnable);
-        if (allModeStartRunnable != null) handler.removeCallbacks(allModeStartRunnable);
-        if (fadeRunnable != null) handler.removeCallbacks(fadeRunnable);
-        if (allModeAutoExitRunnable != null) handler.removeCallbacks(allModeAutoExitRunnable);
+        handler.removeCallbacksAndMessages(null);
         if (player != null) {
             player.release();
             player = null;
         }
     }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (player == null) {
+            player = new ExoPlayer.Builder(this).build();
+            playerView.setPlayer(player);
+            player.setRepeatMode(Player.REPEAT_MODE_OFF);
+
+            player.addListener(new Player.Listener() {
+                @Override
+                public void onPlaybackStateChanged(int state) {
+                    if (state == Player.STATE_ENDED) {
+                        buscarYReproducirVideoAleatorio(baseUrl);
+                    }
+                }
+
+                @Override
+                public void onPlayerError(PlaybackException error) {
+                    Log.e(TAG, "Error de reproducción: " + error.getMessage());
+                    if (!isFinishing()) {
+                        handler.postDelayed(() -> buscarYReproducirVideoAleatorio(baseUrl), 5000);
+                    }
+                }
+            });
+        }
+    }
+
+
+
 
     // ---- Búsqueda de videos en USB (opcional) ----
     private List<File> buscarVideosEnUsb() {
