@@ -82,7 +82,8 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Subred / server ----
     private static final String SUBRED = "192.168.0.";
     private static final int PUERTO = 8080;
-    private static final String PATH_VIDEOS = "/Beauty/";
+    //private static final String PATH_VIDEOS = "/Aestheticboy/";
+    private static final String PATH_VIDEOS = "/Cuerpopositivo/";
 
     // IP y base URL
     private String ip = "192.168.0.101";
