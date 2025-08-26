@@ -145,7 +145,7 @@ public class VideoActivity extends AppCompatActivity {
             long delay = (numeroPantalla == 9) ? 300_000L : 30_000L; // tu lógica original
             handler.postDelayed(this, delay);
         }
-    };
+    };//jhjd
 
     private void pauseScreenChanger() {
         if (!screenChangerPaused) {
