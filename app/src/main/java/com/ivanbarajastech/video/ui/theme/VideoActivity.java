@@ -91,7 +91,12 @@ public class VideoActivity extends AppCompatActivity {
 
     // ---- Subred / server ----
     private static final String SUBRED = "192.168.0.";
+
     private static final int PUERTO = 8080;
+    private static final int CONTROL_PUERTO = PUERTO;
+
+    // Si tus scripts viven en raíz del host de control, deja PATH vacío:
+    private static final String CONTROL_PATH = ""; // o "/control/" si aplica
     private static final String PATH_VIDEOS = "/Beauty/";
 
     // Archivos de persistencia (sin SharedPreferences)
@@ -600,7 +605,8 @@ public class VideoActivity extends AppCompatActivity {
 
     // ---- Control de sonido por “pantalla activa” + MODO TODOS ----
     private void verificarPantallaYControlarSonido(Context context) {
-        String url = "http://" + ip + "/get_pantalla.php"; // agrega :PUERTO si aplica
+       // String url = "http://" + ip + "/get_pantalla.php"; // agrega :PUERTO si aplica
+        String url = "http://" + ip + ":" + CONTROL_PUERTO + CONTROL_PATH + "get_pantalla.php";
         Log.d("PantallaCheck", "GET: " + url);
 
         RequestQueue queue = Volley.newRequestQueue(context);
@@ -824,8 +830,8 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     public void actualizarValor(Context context, String tipo, String valor) {
-        String url = "http://" + ip + "/update_acceso.php"; // agrega :PUERTO si aplica
-
+        //String url = "http://" + ip + "/update_acceso.php"; // agrega :PUERTO si aplica
+        String url = "http://" + ip + ":" + CONTROL_PUERTO + CONTROL_PATH + "update_acceso.php";
         RequestQueue queue = Volley.newRequestQueue(context);
         JSONObject jsonBody = new JSONObject();
         try {
@@ -1220,8 +1226,5 @@ public class VideoActivity extends AppCompatActivity {
         }
         return super.onKeyUp(keyCode, event);
     }
-
-
-
 
 }
