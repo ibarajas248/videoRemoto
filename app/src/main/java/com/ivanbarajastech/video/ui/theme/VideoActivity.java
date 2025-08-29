@@ -102,7 +102,7 @@ public class VideoActivity extends AppCompatActivity {
 
     // APIs de control SIN puerto (80)
     private static final String CONTROL_PATH = "";     // "" | "/control" | "control/"
-    private static final String PATH_VIDEOS = "/Beauty/"; // "/Beauty" | "Beauty/"
+    private static final String PATH_VIDEOS = "/9/"; // "/Beauty" | "Beauty/"
 
     // Persistencia (archivos)
     private File ipFile;
@@ -118,7 +118,7 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Pantallas / sonido ----
     private final Random random = new Random();
     private int numPantalla;
-    private final int numeroPantalla = 6;
+    private final int numeroPantalla = 9;
 
     // ---- Estado de ciclo de vida ----
     private volatile boolean destroyed = false;
