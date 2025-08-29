@@ -1,4 +1,5 @@
 package com.ivanbarajastech.video.ui.theme;
+
 import android.view.GestureDetector;
 import androidx.core.view.GestureDetectorCompat;
 import android.view.HapticFeedbackConstants;
@@ -42,6 +43,7 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
 
+import com.android.volley.AuthFailureError;
 import com.android.volley.Request;
 import com.android.volley.RequestQueue;
 import com.android.volley.toolbox.JsonObjectRequest;
@@ -67,24 +69,27 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * - Reproduce .mp4 desde almacenamiento local (descargados previamente).
- * - Descubre servidor en LAN; permite IP manual (solo 1 vez en toda la vida de la app).
- * - Audio: pantalla activa o modo TODOS (v==9) con progresión 2 min + fade-in.
- * - Auto-salida de TODOS; reanudación del cambiador; inmunidad breve para evitar reentrada.
- * - Sin SharedPreferences: persistencia por archivos internos.
+ * - Descubre servidor en LAN; permite IP manual 1 sola vez (persistida en archivo).
+ * - Control: get_pantalla.php (GET, SIN puerto), update_acceso.php (POST JSON, SIN puerto).
+ * - Audio: SOLO suena si v == numeroPantalla; en v==9 (TODOS) hace offset+fade y auto-salida.
  */
 public class VideoActivity extends AppCompatActivity {
 
     private static final String TAG = "VideoActivity";
-    private boolean audible = false;                 // estado lógico: audible vs silenciado
-    private Runnable playerFade = null;              // runnable del fade interno
-    private static final float MIN_VOL = 0.02f;      // no uses 0 duro (evita clic/pops)
-    private static final float ACTIVE_VOL = 0.55f;   // volumen de operación (ajusta a gusto)
-    private static final int FADE_IN_MS = 1000;      // fade-in normal
+
+    // ===== Volumen (ExoPlayer) =====
+    private boolean audible = false;
+    private Runnable playerFade = null;
+    private static final float MIN_VOL = 0.00f;
+    private static final float ACTIVE_VOL = 0.55f;
+    private static final int FADE_IN_MS = 1000;
     private static final int FADE_OUT_MS = 400;
-    private GestureDetectorCompat gestureDetector;
+
     // ---- Reproductor ----
     private ExoPlayer player;
     private PlayerView playerView;
@@ -92,20 +97,20 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Subred / server ----
     private static final String SUBRED = "192.168.0.";
 
+    // Servidor de VIDEOS (si tus .mp4 están en 8080, mantenlo)
     private static final int PUERTO = 8080;
-    private static final int CONTROL_PUERTO = PUERTO;
 
-    // Si tus scripts viven en raíz del host de control, deja PATH vacío:
-    private static final String CONTROL_PATH = ""; // o "/control/" si aplica
-    private static final String PATH_VIDEOS = "/Beauty/";
+    // APIs de control SIN puerto (80)
+    private static final String CONTROL_PATH = "";     // "" | "/control" | "control/"
+    private static final String PATH_VIDEOS = "/Beauty/"; // "/Beauty" | "Beauty/"
 
-    // Archivos de persistencia (sin SharedPreferences)
-    private File ipFile;            // guarda la IP manual (ej: "192.168.0.50")
-    private File promptShownFlag;   // solo para marcar que ya mostramos el diálogo 1 vez
+    // Persistencia (archivos)
+    private File ipFile;
+    private File promptShownFlag;
 
-    // IP y base URL por defecto
+    // IP y base URL (videos)
     private String ip = SUBRED + "101";
-    private String baseUrl = "http://" + SUBRED + "101:" + PUERTO + PATH_VIDEOS;
+    private String baseUrl = "";
 
     // ---- Timers / polling ----
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -113,7 +118,6 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Pantallas / sonido ----
     private final Random random = new Random();
     private int numPantalla;
-    // Número de ESTA pantalla (1..9)
     private final int numeroPantalla = 6;
 
     // ---- Estado de ciclo de vida ----
@@ -121,51 +125,77 @@ public class VideoActivity extends AppCompatActivity {
     private volatile boolean started = false;
 
     // ---- Polling y modo "todos" ----
-    private static final int POLL_MS = 3_000;           // get_pantalla cada 3 s
-    private static final int TOTAL_SCREENS = 9;         // total pantallas
+    private static final int POLL_MS = 1_000;           // get_pantalla cada 3 s
+    private static final int TOTAL_SCREENS = 9;
     private static final int ALL_ON_TOTAL_MS = 120_000; // 2 min progresivo
-    private static final int FADE_DURATION_MS = 10_000; // 10 s fade
-    private static final int FADE_STEP_MS = 500;        // paso de fade
+    private static final int FADE_DURATION_MS = 10_000; // 10 s fade en TODOS
+    private static final int FADE_STEP_MS = 500;
 
     private boolean allModeArmed = false;
     private boolean allModeRunning = false;
     private Runnable allModeStartRunnable = null;
-    private Runnable fadeRunnable = null;
 
-    // Auto-salida del modo TODOS tras 2 min
     private Runnable allModeAutoExitRunnable = null;
-
-    // Anti-reentrada a 9 tras auto-salida
-    private static final int NINE_IMMUNITY_MS = 10_000; // 10s de inmunidad
+    private static final int NINE_IMMUNITY_MS = 10_000;
     private long ignoreNineUntilMs = 0L;
 
-    // Recordatorio del último valor del server (informativo)
     private int lastServerPantalla = -1;
 
-    // Control del cambiador local (30 s)
-    private boolean screenChangerPaused = false;  // true cuando v == 9
-    private boolean screenChangerRunning = false; // si el runnable está programado
+    // Cambiador local (30 s)
+    private boolean screenChangerPaused = false;
+    private boolean screenChangerRunning = false;
 
+    // Control remoto (long-press)
     private static final int LONG_PRESS_MS = 500;
     private boolean centerDown = false;
     private long centerDownAt = 0L;
 
-    // ---- Simulador/cambiador de pantalla cada 30 s ----
+    private GestureDetectorCompat gestureDetector;
+
+    // ===== Helpers URL =====
+    private static String normalizePath(String path, boolean needLeading, boolean needTrailing) {
+        if (path == null) path = "";
+        path = path.trim();
+        if (path.equals("/")) return "/";
+
+        while (path.startsWith("//")) path = path.substring(1);
+        while (path.endsWith("//")) path = path.substring(0, path.length() - 1);
+
+        if (path.startsWith("/")) path = path.substring(1);
+        if (path.endsWith("/"))   path = path.substring(0, path.length() - 1);
+
+        if (path.isEmpty()) return "";
+
+        String out = path;
+        if (needLeading)  out = "/" + out;
+        if (needTrailing) out = out + "/";
+        return out;
+    }
+
+    private String buildVideoBase(String hostIp) {
+        String pv = normalizePath(PATH_VIDEOS, true, true); // "/Beauty/"
+        return "http://" + hostIp + ":" + PUERTO + pv;
+    }
+
+    // Control SIN puerto (80)
+    private String controlUrl(String endpoint) {
+        String cp = normalizePath(CONTROL_PATH, true, false); // "/control" o ""
+        String sep = cp.isEmpty() ? "/" : (cp + "/");
+        return "http://" + ip + sep + endpoint;
+    }
+
+    // ---- Cambiador cada 30 s ----
     private final Runnable cambiarPantalla = new Runnable() {
-        @Override
-        public void run() {
-            if (destroyed || screenChangerPaused) {
-                screenChangerRunning = false;
-                return;
-            }
+        @Override public void run() {
+            if (destroyed || screenChangerPaused) { screenChangerRunning = false; return; }
             screenChangerRunning = true;
 
-            numPantalla = random.nextInt(TOTAL_SCREENS) + 1; // aleatorio 1..9
-            if (numPantalla == 9) numPantalla = 1; // evita 9 en modo normal
+            numPantalla = random.nextInt(TOTAL_SCREENS) + 1; // 1..9
+            if (numPantalla == 9) numPantalla = 1;
             Log.d(TAG, "Nuevo valor pantalla (local/random): " + numPantalla);
             actualizarValor(VideoActivity.this, "pantalla", String.valueOf(numPantalla));
 
-            long delay = (numeroPantalla == 9) ? 300_000L : 30_000L; // tu lógica original
+            long delay = (numeroPantalla == 9) ? 300_000L : 30_000L;
             handler.postDelayed(this, delay);
         }
     };
@@ -178,7 +208,6 @@ public class VideoActivity extends AppCompatActivity {
             screenChangerRunning = false;
         }
     }
-
     private void resumeScreenChanger() {
         if (screenChangerPaused) {
             Log.i(TAG, "Reanudando cambiador local (v != 9)");
@@ -191,20 +220,20 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     private final Runnable verificarRunnable = new Runnable() {
-        @Override
-        public void run() {
+        @Override public void run() {
             if (destroyed) return;
             verificarPantallaYControlarSonido(getApplicationContext());
             handler.postDelayed(this, POLL_MS);
         }
     };
 
-    // ======== Descarga local y reproducción desde disco ========
-    private File videosDir;                       // carpeta local
+    // ===== Descarga local =====
+    private File videosDir;
     private final List<File> videosLocales = new ArrayList<>();
     private int idxLocal = 0;
     private volatile boolean descargasEnCurso = false;
 
+    // ============ Ciclo de vida ============
     @OptIn(markerClass = UnstableApi.class)
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -212,53 +241,40 @@ public class VideoActivity extends AppCompatActivity {
         setContentView(R.layout.activity_video2);
         Thread.setDefaultUncaughtExceptionHandler(new CrashHandler(this));
 
-        // Archivos de persistencia
         ipFile = new File(getFilesDir(), "ip_manual.txt");
         promptShownFlag = new File(getFilesDir(), "ip_prompt_shown.flag");
 
-        // Si hay IP guardada, úsala antes que la por defecto
         String ipGuardada = leerIpGuardada();
         if (ipGuardada != null && !ipGuardada.trim().isEmpty()) {
             ip = ipGuardada.trim();
-            baseUrl = "http://" + ip + ":" + PUERTO + PATH_VIDEOS;
-            Log.i(TAG, "IP guardada detectada: " + ip);
         }
+        baseUrl = buildVideoBase(ip);
+        Log.i(TAG, "Base videos inicial: " + baseUrl);
 
         connectToWifiIfNotConnected();
+
         playerView = findViewById(R.id.playerView);
         gestureDetector = new GestureDetectorCompat(
                 this,
                 new GestureDetector.SimpleOnGestureListener() {
-                    @Override public boolean onDown(MotionEvent e) {
-                        return true; // imprescindible para que onLongPress dispare
-                    }
+                    @Override public boolean onDown(MotionEvent e) { return true; }
                     @Override public void onLongPress(MotionEvent e) {
-                        if (playerView != null) {
-                            playerView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                        }
+                        if (playerView != null) playerView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                         showManualIpDialogAnytime();
                     }
                 }
         );
-
-
-
-        // --- Modo kiosco + consumir toques pasando por el detector ---
         playerView.setUseController(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
         playerView.setKeepScreenOn(true);
-        playerView.setOnTouchListener((v, event) -> {
-            gestureDetector.onTouchEvent(event);
-            return true; // consumimos el toque para que no aparezcan controles
-        });
+        playerView.setOnTouchListener((v, event) -> { gestureDetector.onTouchEvent(event); return true; });
+
+        enableImmersiveMode();
         ensureBaseUrlThenStart();
 
-        // IMPORTANTE: solo mostramos el diálogo 1 vez en toda la vida de la app
-        // y solo si aún no se inició reproducción tras unos segundos.
         if (!yaSeMostroDialogoIp()) {
             new Handler(Looper.getMainLooper()).postDelayed(() -> {
                 if (!isFinishing() && (player == null || !player.isPlaying())) {
-                    // Solo si no hay reproducción y sigue sin servidor
                     showManualIpDialogUnaVez();
                 }
             }, 5000);
@@ -269,50 +285,32 @@ public class VideoActivity extends AppCompatActivity {
         new Thread(() -> {
             if (destroyed) return;
 
-            // 1) Intenta IP actual (puede ser la guardada)
             if (checkUrlReachable(baseUrl, 2000)) {
                 Log.i(TAG, "Servidor disponible en IP actual: " + ip);
-                runOnUiThread(() -> {
-                    startHandlersAndPlaybackOnce();
-                    iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl);
-                });
+                runOnUiThread(() -> { startHandlersAndPlaybackOnce(); iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl); });
                 return;
             }
 
-            // 2) Si falla, intenta la por defecto .101 (solo si la actual no era .101)
-            String basePorDefecto = "http://" + SUBRED + "101:" + PUERTO + PATH_VIDEOS;
+            String defIp = SUBRED + "101";
+            String basePorDefecto = buildVideoBase(defIp);
             if (!baseUrl.equals(basePorDefecto) && checkUrlReachable(basePorDefecto, 2000)) {
-                ip = SUBRED + "101";
-                baseUrl = basePorDefecto;
+                ip = defIp; baseUrl = basePorDefecto;
                 Log.i(TAG, "Servidor en IP por defecto: " + ip);
-                runOnUiThread(() -> {
-                    startHandlersAndPlaybackOnce();
-                    iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl);
-                });
+                runOnUiThread(() -> { startHandlersAndPlaybackOnce(); iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl); });
                 return;
             }
 
-            // 3) Scaneo automático de subred
             String foundIp = scanForServer(1, 100, 1200);
             if (foundIp != null) {
-                ip = foundIp;
-                baseUrl = "http://" + ip + ":" + PUERTO + PATH_VIDEOS;
+                ip = foundIp; baseUrl = buildVideoBase(ip);
                 Log.i(TAG, "Servidor detectado automáticamente: " + ip);
-                runOnUiThread(() -> {
-                    startHandlersAndPlaybackOnce();
-                    iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl);
-                });
+                runOnUiThread(() -> { startHandlersAndPlaybackOnce(); iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl); });
                 return;
             }
 
-            // 4) Si todo falla, solo mostramos el diálogo si nunca se mostró
             runOnUiThread(() -> {
-                if (!yaSeMostroDialogoIp()) {
-                    showManualIpDialogUnaVez();
-                } else {
-                    // Nunca más mostrar: intentar local
-                    intentarReproLocalSiHay();
-                }
+                if (!yaSeMostroDialogoIp()) { showManualIpDialogUnaVez(); }
+                else { intentarReproLocalSiHay(); }
             });
         }).start();
     }
@@ -320,60 +318,31 @@ public class VideoActivity extends AppCompatActivity {
     private void startHandlersAndPlaybackOnce() {
         if (started || destroyed) return;
         started = true;
-
-        // Activo por requerimiento (cada 30 s), pero se pausa con v == 9
         handler.post(cambiarPantalla);
-
-        // Poll de audio/control
-        long jitter = 500L + random.nextInt(2500); // para desfasar equipos
+        long jitter = 500L + random.nextInt(2500);
         handler.postDelayed(verificarRunnable, jitter);
     }
 
-    // Inmersivo
     private void enableImmersiveMode() {
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
-        WindowInsetsControllerCompat insets =
-                ViewCompat.getWindowInsetsController(getWindow().getDecorView());
+        WindowInsetsControllerCompat insets = ViewCompat.getWindowInsetsController(getWindow().getDecorView());
         if (insets != null) {
             insets.hide(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.navigationBars());
-            insets.setSystemBarsBehavior(
-                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            insets.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         }
     }
+    @Override public void onWindowFocusChanged(boolean hasFocus) { super.onWindowFocusChanged(hasFocus); if (hasFocus) enableImmersiveMode(); }
 
-    @Override
-    public void onWindowFocusChanged(boolean hasFocus) {
-        super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) enableImmersiveMode();
-    }
-
-    // ===== Persistencia SIN SharedPreferences =====
-    private boolean yaSeMostroDialogoIp() {
-        return promptShownFlag.exists();
-    }
-
+    private boolean yaSeMostroDialogoIp() { return promptShownFlag.exists(); }
     private void marcarDialogoMostradoUnaVez() {
-        try {
-            if (!promptShownFlag.exists()) {
-                try (FileOutputStream fos = new FileOutputStream(promptShownFlag)) {
-                    fos.write("shown".getBytes());
-                }
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "No se pudo marcar prompt mostrado", e);
-        }
+        try { if (!promptShownFlag.exists()) { try (FileOutputStream fos = new FileOutputStream(promptShownFlag)) { fos.write("shown".getBytes()); } } }
+        catch (Exception e) { Log.e(TAG, "No se pudo marcar prompt mostrado", e); }
     }
 
     private void guardarIpManual(String ipManual) {
-        try (FileOutputStream fos = new FileOutputStream(ipFile)) {
-            fos.write(ipManual.getBytes());
-            fos.flush();
-            Log.i(TAG, "IP manual guardada: " + ipManual);
-        } catch (Exception e) {
-            Log.e(TAG, "Error guardando IP manual", e);
-        }
+        try (FileOutputStream fos = new FileOutputStream(ipFile)) { fos.write(ipManual.getBytes()); fos.flush(); Log.i(TAG, "IP manual guardada: " + ipManual); }
+        catch (Exception e) { Log.e(TAG, "Error guardando IP manual", e); }
     }
-
     private String leerIpGuardada() {
         try {
             if (!ipFile.exists()) return null;
@@ -381,10 +350,7 @@ public class VideoActivity extends AppCompatActivity {
                 String line = br.readLine();
                 return (line == null) ? null : line.trim();
             }
-        } catch (Exception e) {
-            Log.e(TAG, "Error leyendo IP guardada", e);
-            return null;
-        }
+        } catch (Exception e) { Log.e(TAG, "Error leyendo IP guardada", e); return null; }
     }
 
     // ===== Networking helpers =====
@@ -399,41 +365,22 @@ public class VideoActivity extends AppCompatActivity {
             conn.setInstanceFollowRedirects(true);
             int code = conn.getResponseCode();
             return (code >= 200 && code < 400);
-        } catch (Exception e) {
-            return false;
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
+        } catch (Exception e) { return false; }
+        finally { if (conn != null) conn.disconnect(); }
     }
 
     @SuppressLint("MissingPermission")
     private void connectToWifiIfNotConnected() {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         NetworkInfo an = cm.getActiveNetworkInfo();
-
-        if (an != null && an.isConnected() && an.getType() == ConnectivityManager.TYPE_WIFI) {
-            Log.i(TAG, "Wi-Fi OK");
-            return;
-        }
+        if (an != null && an.isConnected() && an.getType() == ConnectivityManager.TYPE_WIFI) { Log.i(TAG, "Wi-Fi OK"); return; }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiNetworkSpecifier specifier = new WifiNetworkSpecifier.Builder()
-                    .setSsid("Ned")
-                    .setWpa2Passphrase("flanders")
-                    .build();
-
-            NetworkRequest request = new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .setNetworkSpecifier(specifier)
-                    .build();
-
+            WifiNetworkSpecifier specifier = new WifiNetworkSpecifier.Builder().setSsid("Ned").setWpa2Passphrase("flanders").build();
+            NetworkRequest request = new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).setNetworkSpecifier(specifier).build();
             ConnectivityManager connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            connectivityManager.requestNetwork(request, new ConnectivityManager.NetworkCallback() {
-                @Override
-                public void onAvailable(Network network) {
-                    connectivityManager.bindProcessToNetwork(network);
-                    Log.i(TAG, "Conectado a red Ned");
-                }
+            connectivityManager.requestNetwork(request, new android.net.ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) { connectivityManager.bindProcessToNetwork(network); Log.i(TAG, "Conectado a red Ned"); }
             });
         } else {
             WifiManager wifiManager = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -441,7 +388,6 @@ public class VideoActivity extends AppCompatActivity {
             WifiConfiguration wifiConfig = new WifiConfiguration();
             wifiConfig.SSID = String.format("\"%s\"", "Ned");
             wifiConfig.preSharedKey = String.format("\"%s\"", "Flanders");
-
             int netId = wifiManager.addNetwork(wifiConfig);
             wifiManager.disconnect();
             wifiManager.enableNetwork(netId, true);
@@ -453,10 +399,8 @@ public class VideoActivity extends AppCompatActivity {
     private String scanForServer(int start, int end, int timeoutMsPerHost) {
         for (int i = start; i <= end && !destroyed; i++) {
             String host = SUBRED + i;
-            String testUrl = "http://" + host + ":" + PUERTO + PATH_VIDEOS;
-            if (checkUrlReachable(testUrl, timeoutMsPerHost)) {
-                return host;
-            }
+            String testUrl = buildVideoBase(host);
+            if (checkUrlReachable(testUrl, timeoutMsPerHost)) return host;
         }
         return null;
     }
@@ -470,10 +414,7 @@ public class VideoActivity extends AppCompatActivity {
         editText.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});
 
         FrameLayout container = new FrameLayout(this);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-        );
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         int margin = (int) (16 * getResources().getDisplayMetrics().density);
         params.leftMargin = margin; params.rightMargin = margin;
         editText.setLayoutParams(params);
@@ -487,44 +428,34 @@ public class VideoActivity extends AppCompatActivity {
                 .setNegativeButton("Cancelar", (d, w) -> d.dismiss())
                 .create();
 
-        dialog.setOnShowListener(dlg -> {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-                String sufijo = editText.getText().toString().trim();
-                int n;
-                try { n = Integer.parseInt(sufijo); } catch (Exception e) { editText.setError("Solo 1-254"); return; }
-                if (n < 1 || n > 254) { editText.setError("Rango 1-254"); return; }
+        dialog.setOnShowListener(dlg -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String sufijo = editText.getText().toString().trim();
+            int n; try { n = Integer.parseInt(sufijo); } catch (Exception e) { editText.setError("Solo 1-254"); return; }
+            if (n < 1 || n > 254) { editText.setError("Rango 1-254"); return; }
 
-                String host = SUBRED + n;
-                String url  = "http://" + host + ":" + PUERTO + PATH_VIDEOS;
+            String host = SUBRED + n;
+            String url  = buildVideoBase(host);
 
-                new Thread(() -> {
-                    boolean ok = checkUrlReachable(url, 2000);
-                    runOnUiThread(() -> {
-                        if (ok) {
-                            ip = host;
-                            baseUrl = url;
-                            guardarIpManual(ip);
-                            Toast.makeText(this, "Servidor: " + ip, Toast.LENGTH_SHORT).show();
-                            dialog.dismiss();
-
-                            // Reinicia descargas y sigue reproduciendo local mientras tanto
-                            iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl);
-                        } else {
-                            Toast.makeText(this, "No respondió: " + host, Toast.LENGTH_LONG).show();
-                        }
-                    });
-                }).start();
-            });
-        });
+            new Thread(() -> {
+                boolean ok = checkUrlReachable(url, 2000);
+                runOnUiThread(() -> {
+                    if (ok) {
+                        ip = host; baseUrl = url;
+                        guardarIpManual(ip);
+                        Toast.makeText(this, "Servidor: " + ip, Toast.LENGTH_SHORT).show();
+                        dialog.dismiss();
+                        iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl);
+                    } else {
+                        Toast.makeText(this, "No respondió: " + host, Toast.LENGTH_LONG).show();
+                    }
+                });
+            }).start();
+        }));
         dialog.show();
     }
 
-
-    // ===== Diálogo manual — SOLO UNA VEZ =====
     private void showManualIpDialogUnaVez() {
-        // marcar como mostrado SIEMPRE para no repetirlo en el futuro
         marcarDialogoMostradoUnaVez();
-
         if (destroyed) return;
 
         final EditText editText = new EditText(this);
@@ -533,13 +464,9 @@ public class VideoActivity extends AppCompatActivity {
         editText.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});
 
         FrameLayout container = new FrameLayout(this);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-        );
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         int margin = (int) (16 * getResources().getDisplayMetrics().density);
-        params.leftMargin = margin;
-        params.rightMargin = margin;
+        params.leftMargin = margin; params.rightMargin = margin;
         editText.setLayoutParams(params);
         container.addView(editText);
 
@@ -555,58 +482,41 @@ public class VideoActivity extends AppCompatActivity {
                 })
                 .create();
 
-        dialog.setOnShowListener(dlg -> {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-                String sufijo = editText.getText().toString().trim();
-                if (sufijo.isEmpty()) {
-                    editText.setError("Ingresa un número (1-254)");
-                    return;
-                }
-                int n;
-                try {
-                    n = Integer.parseInt(sufijo);
-                } catch (NumberFormatException e) {
-                    editText.setError("Solo números (1-254)");
-                    return;
-                }
-                if (n < 1 || n > 254) {
-                    editText.setError("Rango permitido: 1-254");
-                    return;
-                }
-                String host = SUBRED + n;
-                String url = "http://" + host + ":" + PUERTO + PATH_VIDEOS;
+        dialog.setOnShowListener(dlg -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String sufijo = editText.getText().toString().trim();
+            if (sufijo.isEmpty()) { editText.setError("Ingresa un número (1-254)"); return; }
+            int n; try { n = Integer.parseInt(sufijo); } catch (NumberFormatException e) { editText.setError("Solo números (1-254)"); return; }
+            if (n < 1 || n > 254) { editText.setError("Rango permitido: 1-254"); return; }
 
-                new Thread(() -> {
-                    boolean ok = checkUrlReachable(url, 2000);
-                    runOnUiThread(() -> {
-                        if (ok) {
-                            ip = host;
-                            baseUrl = url;
-                            guardarIpManual(ip); // persistir IP manual
-                            Toast.makeText(this, "Servidor: " + ip, Toast.LENGTH_SHORT).show();
-                            dialog.dismiss();
-                            startHandlersAndPlaybackOnce();
-                            iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl);
-                        } else {
-                            // No responde, pero ya no volveremos a mostrar el diálogo
-                            guardarIpManual(host); // aún así guardamos lo que ingresó (por si luego aparece)
-                            dialog.dismiss();
-                            Toast.makeText(this, "La IP ingresada no respondió. Reproduciendo local si existe.", Toast.LENGTH_LONG).show();
-                            intentarReproLocalSiHay();
-                        }
-                    });
-                }).start();
+            String host = SUBRED + n;
+            String url  = buildVideoBase(host);
 
-            });
-        });
+            new Thread(() -> {
+                boolean ok = checkUrlReachable(url, 2000);
+                runOnUiThread(() -> {
+                    if (ok) {
+                        ip = host; baseUrl = url;
+                        guardarIpManual(ip);
+                        Toast.makeText(this, "Servidor: " + ip, Toast.LENGTH_SHORT).show();
+                        dialog.dismiss();
+                        startHandlersAndPlaybackOnce();
+                        iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl);
+                    } else {
+                        guardarIpManual(host);
+                        dialog.dismiss();
+                        Toast.makeText(this, "La IP ingresada no respondió. Reproduciendo local si existe.", Toast.LENGTH_LONG).show();
+                        intentarReproLocalSiHay();
+                    }
+                });
+            }).start();
+        }));
 
         dialog.show();
     }
 
-    // ---- Control de sonido por “pantalla activa” + MODO TODOS ----
+    // ======== AUDIO: reglas exactas ========
     private void verificarPantallaYControlarSonido(Context context) {
-       // String url = "http://" + ip + "/get_pantalla.php"; // agrega :PUERTO si aplica
-        String url = "http://" + ip + ":" + CONTROL_PUERTO + CONTROL_PATH + "get_pantalla.php";
+        final String url = controlUrl("get_pantalla.php"); // SIN puerto
         Log.d("PantallaCheck", "GET: " + url);
 
         RequestQueue queue = Volley.newRequestQueue(context);
@@ -618,9 +528,8 @@ public class VideoActivity extends AppCompatActivity {
                     try {
                         JSONObject json = new JSONObject(response);
                         String valor = json.optString("valor", null);
-                        Log.d("PantallaCheck", "Valor recibido: " + valor);
 
-                        if (valor == null) {
+                        if (valor == null || valor.equals("null") || valor.isEmpty()) {
                             lastServerPantalla = -1;
                             cancelAllMode();
                             cancelAllModeAutoExit();
@@ -629,34 +538,25 @@ public class VideoActivity extends AppCompatActivity {
                             return;
                         }
 
-                        int v = Integer.parseInt(valor);
+                        int v = Integer.parseInt(valor.trim());
                         lastServerPantalla = v;
 
-                        // ¿Estamos en inmunidad post-9?
                         boolean nineImmune = (System.currentTimeMillis() < ignoreNineUntilMs);
 
                         if (v == 9 && !nineImmune) {
-                            // --- MODO TODOS normal ---
+                            // MODO TODOS
                             pauseScreenChanger();
-
                             if (!allModeArmed && !allModeRunning) {
                                 armAllMode(context);
                             }
-
-                            // Programa (una sola vez) la auto-salida tras 2 minutos
                             if (allModeAutoExitRunnable == null) {
                                 allModeAutoExitRunnable = () -> {
                                     if (destroyed) return;
                                     Log.i(TAG, "Auto-salida de modo TODOS tras 2 minutos");
-
-                                    // 1) Evitar re-entrar a 9 durante unos segundos
                                     ignoreNineUntilMs = System.currentTimeMillis() + NINE_IMMUNITY_MS;
-
-                                    // 2) Salir de modo todos y reanudar cambiador 30s
                                     cancelAllMode();
+                                    setAudible(false);
                                     resumeScreenChanger();
-
-                                    // 3) Forzar un valor inicial post-9 (solo pantalla 1)
                                     if (numeroPantalla == 1) {
                                         int next = random.nextInt(TOTAL_SCREENS) + 1;
                                         if (next == 9) next = 1;
@@ -670,14 +570,11 @@ public class VideoActivity extends AppCompatActivity {
                             return;
                         }
 
-                        // --- Cualquier valor distinto de 9, o 9 pero en inmunidad ---
-                        if (allModeArmed || allModeRunning) {
-                            cancelAllMode();
-                        }
+                        // v != 9 o 9 pero con inmunidad
+                        if (allModeArmed || allModeRunning) cancelAllMode();
                         cancelAllModeAutoExit();
                         resumeScreenChanger();
 
-                        // Modo individual
                         if (v == numeroPantalla) {
                             activarSonido(context);
                         } else {
@@ -686,13 +583,17 @@ public class VideoActivity extends AppCompatActivity {
 
                     } catch (Exception e) {
                         Log.e("PantallaCheck", "Error JSON: " + e.getMessage(), e);
+                        silenciarSonido(context);
                     }
                 },
-                error -> Log.e("PantallaCheck", "HTTP error: " + error));
+                error -> {
+                    Log.e("PantallaCheck", "HTTP error: " + error);
+                    silenciarSonido(context);
+                });
         queue.add(request);
     }
 
-    // Programa el encendido progresivo (según numeroPantalla) y fade-in local
+    // Programa el encendido progresivo (según numeroPantalla) y fade-in local para TODOS
     private void armAllMode(Context context) {
         allModeArmed = true;
         allModeRunning = false;
@@ -702,36 +603,29 @@ public class VideoActivity extends AppCompatActivity {
 
         Log.i(TAG, "Armando modo TODOS. numeroPantalla=" + numeroPantalla + " offsetMs=" + offsetMs + "ms");
 
-        // Asegura volumen mínimo antes de programar el fade
+        // Asegura silencio antes del fade
         if (player != null) {
             cancelPlayerFade();
             player.setVolume(MIN_VOL);
-            audible = false; // estado lógico en "silencio"
+            audible = false;
         }
 
         allModeStartRunnable = new Runnable() {
-            @Override
-            public void run() {
+            @Override public void run() {
                 if (destroyed) return;
                 allModeRunning = true;
                 Log.i(TAG, "Iniciando FADE modo TODOS en pantalla " + numeroPantalla);
-                // Sube con el mismo tiempo que tenías configurado para el fade
                 startPlayerFade(player.getVolume(), ACTIVE_VOL, FADE_DURATION_MS, FADE_STEP_MS);
-                audible = true; // ya estamos audibles
+                audible = true; // suena durante la ventana de TODOS
             }
         };
         handler.postDelayed(allModeStartRunnable, offsetMs);
     }
 
-
     private void cancelAllMode() {
         if (allModeStartRunnable != null) {
             handler.removeCallbacks(allModeStartRunnable);
             allModeStartRunnable = null;
-        }
-        if (fadeRunnable != null) {
-            handler.removeCallbacks(fadeRunnable);
-            fadeRunnable = null;
         }
         allModeArmed = false;
         allModeRunning = false;
@@ -744,116 +638,14 @@ public class VideoActivity extends AppCompatActivity {
         }
     }
 
-    private void startFadeToHalfVolume(Context context, int durationMs, int stepMs) {
-        AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-        if (am == null) return;
+    // ===== Callbacks de audio (solo tocan player.setVolume) =====
+    private void activarSonido(Context context) { setAudible(true); }
+    private void silenciarSonido(Context context) { setAudible(false); }
 
-        final int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-        final int target = Math.max(1, max ); // mitad aprox (puedes ajustar)
-        final int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-
-        final int steps = Math.max(1, durationMs / stepMs);
-        final float delta = (target - current) / (float) steps;
-
-        final long[] i = {0};
-        fadeRunnable = new Runnable() {
-            @Override
-            public void run() {
-                if (destroyed) return;
-
-                int newVol = Math.round(current + (i[0] + 1) * delta);
-                newVol = Math.max(0, Math.min(max, newVol));
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0);
-
-                i[0]++;
-                if (i[0] < steps) {
-                    handler.postDelayed(this, stepMs);
-                } else {
-                    fadeRunnable = null;
-                    Log.i(TAG, "Fade completo. Volumen=" + am.getStreamVolume(AudioManager.STREAM_MUSIC));
-                }
-            }
-        };
-
-        handler.post(fadeRunnable);
-    }
-
-    private void activarSonido(Context context) {
-        audible = true;
-
-    }
-
-    private void silenciarSonido(Context context) {
-
-        audible = false;
-
-    }
-
-
-    // ---- (Conservado) Buscar .mp4 en servidor (no se usa por defecto) ----
-    private void buscarYReproducirVideoAleatorio(String baseUrl) {
-        new Thread(() -> {
-            try {
-                Document doc = Jsoup.connect(baseUrl)
-                        .timeout(5000)
-                        .userAgent("Mozilla/5.0")
-                        .get();
-
-                Elements links = doc.select("a[href$=.mp4]");
-                List<String> videoUrls = new ArrayList<>();
-                for (Element link : links) {
-                    String href = link.attr("href");
-                    if (!href.startsWith("http")) {
-                        href = baseUrl + href;
-                    }
-                    videoUrls.add(href);
-                }
-
-                if (!videoUrls.isEmpty()) {
-                    Collections.shuffle(videoUrls);
-                    String randomVideo = videoUrls.get(0);
-                    runOnUiThread(() -> playVideo(randomVideo));
-                } else {
-                    runOnUiThread(() -> {
-                        Toast.makeText(this, "No se encontraron videos .mp4", Toast.LENGTH_LONG).show();
-                        handler.postDelayed(() -> buscarYReproducirVideoAleatorio(this.baseUrl), 10_000);
-                    });
-                }
-            } catch (Exception e) {
-                Log.e(TAG, "Error cargando lista de videos", e);
-                runOnUiThread(() -> {
-                    Toast.makeText(this, "Error al cargar videos. Reintentando...", Toast.LENGTH_SHORT).show();
-                    handler.postDelayed(() -> buscarYReproducirVideoAleatorio(this.baseUrl), 10_000);
-                });
-            }
-        }).start();
-    }
-
-    public void actualizarValor(Context context, String tipo, String valor) {
-        //String url = "http://" + ip + "/update_acceso.php"; // agrega :PUERTO si aplica
-        String url = "http://" + ip + ":" + CONTROL_PUERTO + CONTROL_PATH + "update_acceso.php";
-        RequestQueue queue = Volley.newRequestQueue(context);
-        JSONObject jsonBody = new JSONObject();
-        try {
-            jsonBody.put("tipo", tipo);
-            jsonBody.put("valor", valor);
-        } catch (JSONException e) {
-            Log.e(TAG, "JSON body error", e);
-        }
-
-        JsonObjectRequest request = new JsonObjectRequest(
-                Request.Method.POST,
-                url,
-                jsonBody,
-                response -> Log.d("RESPUESTA", response.toString()),
-                error -> Log.e("ERROR_RESPUESTA", String.valueOf(error))
-        );
-        queue.add(request);
-    }
+    // =================== Reproducción ===================
 
     private void playVideo(String videoUrl) {
-        if (player == null) return; // ya se crea en onStart()
-
+        if (player == null) return;
         player.stop();
         MediaItem mediaItem = MediaItem.fromUri(Uri.parse(videoUrl));
         player.setMediaItem(mediaItem);
@@ -861,16 +653,11 @@ public class VideoActivity extends AppCompatActivity {
         player.play();
     }
 
-
-
     @Override
     protected void onDestroy() {
         super.onDestroy();
         handler.removeCallbacksAndMessages(null);
-        if (player != null) {
-            player.release();
-            player = null;
-        }
+        if (player != null) { player.release(); player = null; }
         destroyed = true;
     }
 
@@ -882,20 +669,21 @@ public class VideoActivity extends AppCompatActivity {
             playerView.setPlayer(player);
             player.setRepeatMode(Player.REPEAT_MODE_OFF);
 
+            // Arrancar siempre en silencio
+            player.setVolume(MIN_VOL);
+            audible = false;
+
+            ensureSystemVolumeNotZero();
+
             player.addListener(new Player.Listener() {
-                @Override
-                public void onPlaybackStateChanged(int state) {
+                @Override public void onPlaybackStateChanged(int state) {
                     if (state == Player.STATE_ENDED) {
-                        // Encadenar desde LOCAL
                         reproducirSiguienteLocal();
                     }
                 }
-
-                @Override
-                public void onPlayerError(PlaybackException error) {
+                @Override public void onPlayerError(PlaybackException error) {
                     Log.e(TAG, "Error de reproducción: " + error.getMessage());
                     if (!isFinishing()) {
-                        // Reintenta con el siguiente LOCAL para no tocar servidor
                         handler.postDelayed(VideoActivity.this::reproducirSiguienteLocal, 2000);
                     }
                 }
@@ -903,18 +691,27 @@ public class VideoActivity extends AppCompatActivity {
         }
     }
 
+    private void ensureSystemVolumeNotZero() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null && am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+                int half = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) / 2);
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, half, 0);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "No se pudo ajustar volumen del sistema: " + e.getMessage());
+        }
+    }
+
     // ---- Búsqueda de videos en USB (opcional) ----
     private List<File> buscarVideosEnUsb() {
         List<File> archivosVideo = new ArrayList<>();
         File storageRoot = new File("/storage");
-
         File[] posiblesUnidades = storageRoot.listFiles(file ->
-                file.isDirectory()
-                        && file.canRead()
+                file.isDirectory() && file.canRead()
                         && !file.getAbsolutePath().contains("emulated")
                         && !file.getAbsolutePath().contains("self")
         );
-
         if (posiblesUnidades != null) {
             for (File unidad : posiblesUnidades) {
                 Log.i(TAG, "Posible USB: " + unidad.getAbsolutePath());
@@ -923,7 +720,6 @@ public class VideoActivity extends AppCompatActivity {
         } else {
             Log.w(TAG, "No se encontraron unidades en /storage");
         }
-
         if (archivosVideo.isEmpty()) {
             Log.i(TAG, "No se encontraron archivos de video en dispositivos USB.");
         }
@@ -934,7 +730,6 @@ public class VideoActivity extends AppCompatActivity {
         if (dir == null || !dir.canRead()) return;
         File[] files = dir.listFiles(file -> !file.isHidden() && file.canRead());
         if (files == null) return;
-
         for (File file : files) {
             if (file.isDirectory()) {
                 buscarVideosEnDirectorio(file, lista);
@@ -953,11 +748,9 @@ public class VideoActivity extends AppCompatActivity {
         if (descargasEnCurso) return;
         descargasEnCurso = true;
 
-        // Carpeta privada de la app (no requiere permisos)
         videosDir = new File(getExternalFilesDir(null), "videos_kiosco");
         if (!videosDir.exists()) videosDir.mkdirs();
 
-        // Un pequeño jitter para repartir carga inicial entre TVs
         long jitter = 2000 + random.nextInt(7000);
         handler.postDelayed(() -> descargarSecuencial(baseUrl), jitter);
     }
@@ -965,7 +758,6 @@ public class VideoActivity extends AppCompatActivity {
     private void descargarSecuencial(String baseUrl) {
         new Thread(() -> {
             try {
-                // 1) Obtener listado de .mp4 UNA sola vez
                 Document doc = Jsoup.connect(baseUrl)
                         .timeout(8000)
                         .userAgent("Mozilla/5.0")
@@ -988,20 +780,16 @@ public class VideoActivity extends AppCompatActivity {
                     return;
                 }
 
-                // 2) Descarga secuencial (no saturar server)
                 int okCount = 0;
                 for (String u : urls) {
                     if (destroyed) return;
                     boolean ok = descargarSiNoExiste(u, videosDir);
                     if (ok) okCount++;
-
-                    // Al tener el primer archivo listo, ya podemos arrancar playback local
                     if (okCount == 1 && (player != null)) {
                         runOnUiThread(this::reproducirSiguienteLocal);
                     }
                 }
 
-                // 3) Construir catálogo local completo
                 refrescarCatalogoLocal();
 
                 if (videosLocales.isEmpty()) {
@@ -1011,10 +799,8 @@ public class VideoActivity extends AppCompatActivity {
                     );
                 } else {
                     runOnUiThread(() -> {
-                        if (player != null) {
-                            if (player.getPlaybackState() == Player.STATE_IDLE) {
-                                reproducirSiguienteLocal();
-                            }
+                        if (player != null && player.getPlaybackState() == Player.STATE_IDLE) {
+                            reproducirSiguienteLocal();
                         }
                     });
                 }
@@ -1034,9 +820,7 @@ public class VideoActivity extends AppCompatActivity {
         File[] list = videosDir.listFiles(f ->
                 f.isFile() && f.getName().toLowerCase().matches(".*\\.(mp4|mkv|mov|avi)$"));
         videosLocales.clear();
-        if (list != null) {
-            Collections.addAll(videosLocales, list);
-        }
+        if (list != null) Collections.addAll(videosLocales, list);
         Collections.shuffle(videosLocales);
         idxLocal = 0;
     }
@@ -1124,29 +908,29 @@ public class VideoActivity extends AppCompatActivity {
 
     private void intentarReproLocalSiHay() {
         videosDir = new File(getExternalFilesDir(null), "videos_kiosco");
-
         File[] list = (videosDir != null) ? videosDir.listFiles(
                 f -> f.isFile() && f.getName().toLowerCase().matches(".*\\.(mp4|mkv|mov|avi)$")
         ) : null;
 
         if (list != null && list.length > 0) {
             refrescarCatalogoLocal();
-            startHandlersAndPlaybackOnce();   // no hace nada si ya estaba iniciado
+            startHandlersAndPlaybackOnce();
             reproducirSiguienteLocal();
-
             Toast.makeText(this, "Sin servidor. Reproduciendo videos guardados.", Toast.LENGTH_LONG).show();
         } else {
             Toast.makeText(this, "No se encontró servidor ni videos locales.", Toast.LENGTH_LONG).show();
         }
     }
+
     @Override
     protected void onResume() {
         super.onResume();
         if (player != null && player.getPlaybackState() == Player.STATE_READY && !player.isPlaying()) {
-            player.play(); // reanuda si quedó pausado
+            player.play();
         }
     }
 
+    // ===== Utilidades de fade por-player =====
     private void cancelPlayerFade() {
         if (playerFade != null) {
             handler.removeCallbacks(playerFade);
@@ -1161,14 +945,14 @@ public class VideoActivity extends AppCompatActivity {
         final int steps = Math.max(1, durMs / stepMs);
         final float delta = (to - from) / (float) steps;
         final float[] v = { from };
-        player.setVolume(Math.max(0f, Math.min(1f, v[0])));
+        player.setVolume(clamp01(v[0]));
 
         playerFade = new Runnable() {
             int i = 0;
             @Override public void run() {
                 if (player == null) return;
                 v[0] += delta;
-                player.setVolume(Math.max(0f, Math.min(1f, v[0])));
+                player.setVolume(clamp01(v[0]));
                 i++;
                 if (i < steps) handler.postDelayed(this, stepMs);
                 else playerFade = null;
@@ -1177,23 +961,20 @@ public class VideoActivity extends AppCompatActivity {
         handler.postDelayed(playerFade, stepMs);
     }
 
-    // Cambia estado audible con debounce (no re-aplica si ya está igual)
+    private float clamp01(float x) { return Math.max(0f, Math.min(1f, x)); }
+
     private void setAudible(boolean makeAudible) {
         if (player == null) return;
-        if (audible == makeAudible) return; // nada que hacer
-
+        if (audible == makeAudible) return; // evita re-aplicar
         audible = makeAudible;
         if (makeAudible) {
-            // sube suave al nivel operativo
             startPlayerFade(player.getVolume(), ACTIVE_VOL, FADE_IN_MS, 50);
         } else {
-            // baja suave y deja un mínimo (evita “clicks”)
             startPlayerFade(player.getVolume(), MIN_VOL, FADE_OUT_MS, 40);
         }
     }
 
-
-
+    // ===== Entradas del control remoto =====
     @Override
     public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
         if (keyCode == android.view.KeyEvent.KEYCODE_MENU
@@ -1207,7 +988,7 @@ public class VideoActivity extends AppCompatActivity {
                 centerDown = true;
                 centerDownAt = System.currentTimeMillis();
             }
-            return true; // consumimos para detectar long-press
+            return true;
         }
         return super.onKeyDown(keyCode, event);
     }
@@ -1219,7 +1000,6 @@ public class VideoActivity extends AppCompatActivity {
             long held = System.currentTimeMillis() - centerDownAt;
             centerDown = false;
             if (held >= LONG_PRESS_MS) {
-                // Pulsación larga en OK → abrir diálogo IP
                 showManualIpDialogAnytime();
                 return true;
             }
@@ -1227,4 +1007,114 @@ public class VideoActivity extends AppCompatActivity {
         return super.onKeyUp(keyCode, event);
     }
 
+    // ===== HTTP al servidor de control =====
+    public void actualizarValor(Context context, String tipo, String valor) {
+        final String url = controlUrl("update_acceso.php"); // SIN puerto
+        Log.d(TAG, "UPDATE POST(JSON): " + url + "  (" + tipo + "=" + valor + ")");
+
+        // 1) Intento por JSON
+        try {
+            JSONObject body = new JSONObject();
+            body.put("tipo", tipo);
+            body.put("valor", valor);
+
+            RequestQueue queue = Volley.newRequestQueue(context);
+            JsonObjectRequest jsonReq = new JsonObjectRequest(
+                    Request.Method.POST,
+                    url,
+                    body,
+                    response -> Log.d("RESPUESTA", "OK(JSON): " + response),
+                    error -> {
+                        int code = (error != null && error.networkResponse != null) ? error.networkResponse.statusCode : -1;
+                        String resp = (error != null && error.networkResponse != null && error.networkResponse.data != null)
+                                ? new String(error.networkResponse.data) : "";
+                        Log.e("ERROR_RESPUESTA", "POST JSON code=" + code + " body=" + resp, error);
+
+                        // 2) Fallback a form-urlencoded si el server no acepta JSON
+                        if (code >= 400 || (resp != null && resp.toLowerCase().contains("falta"))) {
+                            Log.w(TAG, "Reintentando update por FORM...");
+                            actualizarValorForm(context, tipo, valor);
+                        }
+                    }
+            ) {
+                @Override
+                public String getBodyContentType() {
+                    return "application/json; charset=UTF-8";
+                }
+            };
+            queue.add(jsonReq);
+        } catch (JSONException e) {
+            Log.e(TAG, "JSON build error", e);
+            // fallback directo si hubiera error formateando JSON
+            actualizarValorForm(context, tipo, valor);
+        }
+    }
+
+    private void actualizarValorForm(Context context, String tipo, String valor) {
+        final String url = controlUrl("update_acceso.php"); // SIN puerto
+        Log.d(TAG, "UPDATE POST(FORM): " + url + "  (" + tipo + "=" + valor + ")");
+
+        RequestQueue queue = Volley.newRequestQueue(context);
+        StringRequest req = new StringRequest(
+                Request.Method.POST,
+                url,
+                response -> Log.d("RESPUESTA", "OK(FORM): " + response),
+                error -> {
+                    int code = (error != null && error.networkResponse != null) ? error.networkResponse.statusCode : -1;
+                    String body = (error != null && error.networkResponse != null && error.networkResponse.data != null)
+                            ? new String(error.networkResponse.data) : "";
+                    Log.e("ERROR_RESPUESTA", "FORM code=" + code + " body=" + body, error);
+                }
+        ) {
+            @Override
+            protected Map<String, String> getParams() throws AuthFailureError {
+                Map<String, String> params = new HashMap<>();
+                params.put("tipo", tipo);
+                params.put("valor", valor);
+                return params;
+            }
+            @Override
+            public String getBodyContentType() {
+                return "application/x-www-form-urlencoded; charset=UTF-8";
+            }
+        };
+        queue.add(req);
+    }
+
+    // (Conservado) Búsqueda en servidor — no usada por defecto
+    private void buscarYReproducirVideoAleatorio(String baseUrl) {
+        new Thread(() -> {
+            try {
+                Document doc = Jsoup.connect(baseUrl)
+                        .timeout(5000)
+                        .userAgent("Mozilla/5.0")
+                        .get();
+
+                Elements links = doc.select("a[href$=.mp4]");
+                List<String> videoUrls = new ArrayList<>();
+                for (Element link : links) {
+                    String href = link.attr("href");
+                    if (!href.startsWith("http")) href = baseUrl + href;
+                    videoUrls.add(href);
+                }
+
+                if (!videoUrls.isEmpty()) {
+                    Collections.shuffle(videoUrls);
+                    String randomVideo = videoUrls.get(0);
+                    runOnUiThread(() -> playVideo(randomVideo));
+                } else {
+                    runOnUiThread(() -> {
+                        Toast.makeText(this, "No se encontraron videos .mp4", Toast.LENGTH_LONG).show();
+                        handler.postDelayed(() -> buscarYReproducirVideoAleatorio(this.baseUrl), 10_000);
+                    });
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Error cargando lista de videos", e);
+                runOnUiThread(() -> {
+                    Toast.makeText(this, "Error al cargar videos. Reintentando...", Toast.LENGTH_SHORT).show();
+                    handler.postDelayed(() -> buscarYReproducirVideoAleatorio(this.baseUrl), 10_000);
+                });
+            }
+        }).start();
+    }
 }
