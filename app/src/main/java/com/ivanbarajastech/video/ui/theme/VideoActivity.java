@@ -107,6 +107,7 @@ public class VideoActivity extends AppCompatActivity {
     // Persistencia (archivos)
     private File ipFile;
     private File promptShownFlag;
+    private Toast progressToast;
 
     // IP y base URL (videos)
     private String ip = SUBRED + "101";
@@ -118,7 +119,7 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Pantallas / sonido ----
     private final Random random = new Random();
     private int numPantalla;
-    private final int numeroPantalla = 9;
+    private final int numeroPantalla = 1;
 
     // ---- Estado de ciclo de vida ----
     private volatile boolean destroyed = false;
@@ -127,6 +128,8 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Polling y modo "todos" ----
     private static final int POLL_MS = 1_000;           // get_pantalla cada 3 s
     private static final int TOTAL_SCREENS = 9;
+    private static final int RAMP_TOTAL_MS = 120_000;  // 2 min de entrada escalonada
+    private static final int HOLD_ALL_MS  = 120_000;  // 2 min todos juntos
     private static final int ALL_ON_TOTAL_MS = 120_000; // 2 min progresivo
     private static final int FADE_DURATION_MS = 10_000; // 10 s fade en TODOS
     private static final int FADE_STEP_MS = 500;
@@ -552,7 +555,7 @@ public class VideoActivity extends AppCompatActivity {
                             if (allModeAutoExitRunnable == null) {
                                 allModeAutoExitRunnable = () -> {
                                     if (destroyed) return;
-                                    Log.i(TAG, "Auto-salida de modo TODOS tras 2 minutos");
+                                    Log.i(TAG, "Auto-salida de modo TODOS tras rampa+sostén");
                                     ignoreNineUntilMs = System.currentTimeMillis() + NINE_IMMUNITY_MS;
                                     cancelAllMode();
                                     setAudible(false);
@@ -560,13 +563,14 @@ public class VideoActivity extends AppCompatActivity {
                                     if (numeroPantalla == 1) {
                                         int next = random.nextInt(TOTAL_SCREENS) + 1;
                                         if (next == 9) next = 1;
-                                        Log.i(TAG, "Pantalla 1 fuerza cambio post-9 a: " + next);
                                         actualizarValor(VideoActivity.this, "pantalla", String.valueOf(next));
                                     }
                                     allModeAutoExitRunnable = null;
                                 };
-                                handler.postDelayed(allModeAutoExitRunnable, ALL_ON_TOTAL_MS);
+                                // ⬇️ Antes usabas ALL_ON_TOTAL_MS (120s). Ahora son 120s de rampa + 120s de sostén.
+                                handler.postDelayed(allModeAutoExitRunnable, RAMP_TOTAL_MS + HOLD_ALL_MS);
                             }
+
                             return;
                         }
 
@@ -599,9 +603,17 @@ public class VideoActivity extends AppCompatActivity {
         allModeRunning = false;
 
         int order = Math.max(1, Math.min(numeroPantalla, TOTAL_SCREENS));
-        long offsetMs = Math.round((order - 1) * (ALL_ON_TOTAL_MS / (double) TOTAL_SCREENS));
 
-        Log.i(TAG, "Armando modo TODOS. numeroPantalla=" + numeroPantalla + " offsetMs=" + offsetMs + "ms");
+        // Paso entre inicios para que la última empiece a 110s y termine su fade a 120s
+        long stepBetweenStarts = 0L;
+        if (TOTAL_SCREENS > 1) {
+            stepBetweenStarts = Math.max(0L,
+                    Math.round((RAMP_TOTAL_MS - FADE_DURATION_MS) / (double)(TOTAL_SCREENS - 1)));
+        }
+        long offsetMs = (order - 1L) * stepBetweenStarts;
+
+        Log.i(TAG, "Armando modo TODOS. pantalla=" + numeroPantalla +
+                " offset=" + offsetMs + "ms  (step=" + stepBetweenStarts + "ms)");
 
         // Asegura silencio antes del fade
         if (player != null) {
@@ -614,13 +626,14 @@ public class VideoActivity extends AppCompatActivity {
             @Override public void run() {
                 if (destroyed) return;
                 allModeRunning = true;
-                Log.i(TAG, "Iniciando FADE modo TODOS en pantalla " + numeroPantalla);
+                Log.i(TAG, "Inicio FADE TODOS en pantalla " + numeroPantalla);
                 startPlayerFade(player.getVolume(), ACTIVE_VOL, FADE_DURATION_MS, FADE_STEP_MS);
-                audible = true; // suena durante la ventana de TODOS
+                audible = true; // suena durante rampa + sostén
             }
         };
         handler.postDelayed(allModeStartRunnable, offsetMs);
     }
+
 
     private void cancelAllMode() {
         if (allModeStartRunnable != null) {
@@ -755,6 +768,16 @@ public class VideoActivity extends AppCompatActivity {
         handler.postDelayed(() -> descargarSecuencial(baseUrl), jitter);
     }
 
+    private void showProgressToast(String msg) {
+        runOnUiThread(() -> {
+            try {
+                if (progressToast != null) progressToast.cancel();
+            } catch (Exception ignore) {}
+            progressToast = Toast.makeText(VideoActivity.this, msg, Toast.LENGTH_SHORT);
+            progressToast.show();
+        });
+    }
+
     private void descargarSecuencial(String baseUrl) {
         new Thread(() -> {
             try {
@@ -763,62 +786,77 @@ public class VideoActivity extends AppCompatActivity {
                         .userAgent("Mozilla/5.0")
                         .get();
 
-                // ...
-                Elements links = doc.select("a[href$=.mp4]");
+                // Captura .mp4 (insensible a mayúsculas, permite query ?)
+                Elements links = doc.select("a[href~=(?i)\\.mp4($|\\?)]");
+
                 List<String> urls = new ArrayList<>();
                 for (Element link : links) {
-                    String href = link.attr("href");
-                    if (!href.startsWith("http")) href = baseUrl + href;
-                    urls.add(href);
+                    String hrefAbs = link.attr("abs:href");
+                    if (hrefAbs == null || hrefAbs.isEmpty()) {
+                        try { hrefAbs = new URL(new URL(baseUrl), link.attr("href")).toString(); }
+                        catch (Exception ignore) {}
+                    }
+                    if (hrefAbs != null && !hrefAbs.isEmpty()) urls.add(hrefAbs);
                 }
 
-                // ✅ ordenar alfanuméricamente (case-insensitive)
+                // Orden alfanumérico A→Z
                 Collections.sort(urls, String.CASE_INSENSITIVE_ORDER);
 
                 if (urls.isEmpty()) {
                     Log.w(TAG, "No hay .mp4 en el servidor");
-                    runOnUiThread(() ->
-                            Toast.makeText(this, "No se encontraron videos en el servidor", Toast.LENGTH_LONG).show()
-                    );
+                    showProgressToast("No se encontraron videos en el servidor");
                     descargasEnCurso = false;
                     return;
                 }
 
+                final int total = urls.size();
                 int okCount = 0;
-                for (String u : urls) {
+
+                for (int i = 0; i < total; i++) {
                     if (destroyed) return;
+
+                    final int indexHuman = i + 1;
+                    showProgressToast("Descargando " + indexHuman + "/" + total);
+
+                    String u = urls.get(i);
                     boolean ok = descargarSiNoExiste(u, videosDir);
                     if (ok) okCount++;
-                    if (okCount == 1 && (player != null)) {
-                        runOnUiThread(this::reproducirSiguienteLocal);
-                    }
                 }
 
+                // Al terminar TODA la lista
                 refrescarCatalogoLocal();
 
-                if (videosLocales.isEmpty()) {
-                    Log.w(TAG, "Descarga terminada pero no hay archivos locales.");
-                    runOnUiThread(() ->
-                            Toast.makeText(this, "No se logró guardar videos localmente", Toast.LENGTH_LONG).show()
-                    );
-                } else {
+                if (okCount == total && !videosLocales.isEmpty()) {
+                    showProgressToast("Descarga completada: " + okCount + "/" + total + ". Iniciando reproducción…");
                     runOnUiThread(() -> {
-                        if (player != null && player.getPlaybackState() == Player.STATE_IDLE) {
+                        if (player != null) {
+                            // Garantiza inicio limpio del primero del catálogo ya ordenado
+                            idxLocal = 0;
                             reproducirSiguienteLocal();
                         }
                     });
+                }else {
+                    showProgressToast("Descarga incompleta: " + okCount + "/" + total + ". Reproduciendo lo disponible…");
+                    runOnUiThread(() -> {
+                        if (!videosLocales.isEmpty()) {
+                            idxLocal = 0;
+                            reproducirSiguienteLocal();
+                        }
+                    });
+                    // (opcional) reintentar descargar lo que falta:
+                    // handler.postDelayed(() -> descargarSecuencial(baseUrl), 10_000);
                 }
+
             } catch (Exception e) {
                 Log.e(TAG, "Fallo al preparar descargas", e);
-                runOnUiThread(() ->
-                        Toast.makeText(this, "Error preparando descargas. Reintento en 10s...", Toast.LENGTH_SHORT).show()
-                );
+                showProgressToast("Error preparando descargas. Reintento en 10s…");
                 handler.postDelayed(() -> descargarSecuencial(baseUrl), 10_000);
             } finally {
                 descargasEnCurso = false;
             }
         }).start();
     }
+
 
     private void refrescarCatalogoLocal() {
         File[] list = videosDir.listFiles(f ->
@@ -828,7 +866,8 @@ public class VideoActivity extends AppCompatActivity {
         if (list != null) {
             // pasamos a lista y ordenamos por nombre (A→Z), ignorando mayúsculas
             Collections.addAll(videosLocales, list);
-            videosLocales.sort((f1, f2) -> f1.getName().compareToIgnoreCase(f2.getName()));
+            Collections.sort(videosLocales, (f1, f2) -> f1.getName().compareToIgnoreCase(f2.getName()));
+
         }
         // ✅ no barajar
         idxLocal = 0;
