@@ -86,7 +86,7 @@ public class VideoActivity extends AppCompatActivity {
     private boolean audible = false;
     private Runnable playerFade = null;
     private static final float MIN_VOL = 0.00f;
-    private static final float ACTIVE_VOL = 0.55f;
+    private static final float ACTIVE_VOL = 1.0f;
     private static final int FADE_IN_MS = 1000;
     private static final int FADE_OUT_MS = 400;
 
@@ -763,6 +763,7 @@ public class VideoActivity extends AppCompatActivity {
                         .userAgent("Mozilla/5.0")
                         .get();
 
+                // ...
                 Elements links = doc.select("a[href$=.mp4]");
                 List<String> urls = new ArrayList<>();
                 for (Element link : links) {
@@ -770,6 +771,9 @@ public class VideoActivity extends AppCompatActivity {
                     if (!href.startsWith("http")) href = baseUrl + href;
                     urls.add(href);
                 }
+
+                // ✅ ordenar alfanuméricamente (case-insensitive)
+                Collections.sort(urls, String.CASE_INSENSITIVE_ORDER);
 
                 if (urls.isEmpty()) {
                     Log.w(TAG, "No hay .mp4 en el servidor");
@@ -819,11 +823,17 @@ public class VideoActivity extends AppCompatActivity {
     private void refrescarCatalogoLocal() {
         File[] list = videosDir.listFiles(f ->
                 f.isFile() && f.getName().toLowerCase().matches(".*\\.(mp4|mkv|mov|avi)$"));
+
         videosLocales.clear();
-        if (list != null) Collections.addAll(videosLocales, list);
-        Collections.shuffle(videosLocales);
+        if (list != null) {
+            // pasamos a lista y ordenamos por nombre (A→Z), ignorando mayúsculas
+            Collections.addAll(videosLocales, list);
+            videosLocales.sort((f1, f2) -> f1.getName().compareToIgnoreCase(f2.getName()));
+        }
+        // ✅ no barajar
         idxLocal = 0;
     }
+
 
     private boolean descargarSiNoExiste(String urlStr, File dir) {
         HttpURLConnection conn = null;
@@ -893,8 +903,7 @@ public class VideoActivity extends AppCompatActivity {
         }
 
         if (idxLocal >= videosLocales.size()) {
-            idxLocal = 0;
-            Collections.shuffle(videosLocales);
+            idxLocal = 0; // ✅ vuelve al primero, manteniendo el orden A→Z
         }
 
         File f = videosLocales.get(idxLocal++);
