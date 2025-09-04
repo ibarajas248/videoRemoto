@@ -119,7 +119,7 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Pantallas / sonido ----
     private final Random random = new Random();
     private int numPantalla;
-    private final int numeroPantalla = 1;
+    private final int numeroPantalla = 9;
 
     // ---- Estado de ciclo de vida ----
     private volatile boolean destroyed = false;
