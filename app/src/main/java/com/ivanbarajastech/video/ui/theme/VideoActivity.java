@@ -6,6 +6,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Color;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -44,6 +45,7 @@ import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
 
 import com.android.volley.AuthFailureError;
+import com.android.volley.DefaultRetryPolicy;
 import com.android.volley.Request;
 import com.android.volley.RequestQueue;
 import com.android.volley.toolbox.JsonObjectRequest;
@@ -71,6 +73,11 @@ import java.util.List;
 import java.util.Random;
 import java.util.HashMap;
 import java.util.Map;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.Locale;
+import androidx.media3.datasource.RawResourceDataSource;
+
 
 /**
  * - Reproduce .mp4 desde almacenamiento local (descargados previamente).
@@ -93,21 +100,29 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Reproductor ----
     private ExoPlayer player;
     private PlayerView playerView;
+    private boolean immersiveApplied = false;
 
     // ---- Subred / server ----
-    private static final String SUBRED = "192.168.0.";
+    //private static final String SUBRED = "192.168.0.";
+    private static final String SUBRED = "10.203.156.";
+
 
     // Servidor de VIDEOS (si tus .mp4 están en 8080, mantenlo)
     private static final int PUERTO = 8080;
 
     // APIs de control SIN puerto (80)
     private static final String CONTROL_PATH = "";     // "" | "/control" | "control/"
-    private static final String PATH_VIDEOS = "/9/"; // "/Beauty" | "Beauty/"
+    private static final String PATH_VIDEOS = "/1/"; // "/Beauty" | "Beauty/"
 
     // Persistencia (archivos)
     private File ipFile;
     private File promptShownFlag;
     private Toast progressToast;
+
+    // Marcador de caché completa (persistente)
+    private static final String CACHE_FLAG_NAME = "cache_complete.flag";
+    private File cacheCompleteFlag;
+    private volatile boolean serverDisabled = false;
 
     // IP y base URL (videos)
     private String ip = SUBRED + "101";
@@ -119,22 +134,24 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Pantallas / sonido ----
     private final Random random = new Random();
     private int numPantalla;
-    private final int numeroPantalla = 9;
+    private final int numeroPantalla = 1;
 
     // ---- Estado de ciclo de vida ----
     private volatile boolean destroyed = false;
     private volatile boolean started = false;
+    private boolean playbackBootstrapped = false;
 
     // ---- Polling y modo "todos" ----
-    private static final int POLL_MS = 1_000;           // get_pantalla cada 3 s
+    private static final int POLL_MS = 1_000;           // get_pantalla cada 1 s
     private static final int TOTAL_SCREENS = 9;
     private static final int RAMP_TOTAL_MS = 120_000;  // 2 min de entrada escalonada
-    private static final int HOLD_ALL_MS  = 120_000;  // 2 min todos juntos
+    private static final int HOLD_ALL_MS  = 120_000;   // 2 min todos juntos
     private static final int ALL_ON_TOTAL_MS = 120_000; // 2 min progresivo
     private static final int FADE_DURATION_MS = 10_000; // 10 s fade en TODOS
     private static final int FADE_STEP_MS = 500;
 
     private boolean allModeArmed = false;
+    private RequestQueue netQueue;
     private boolean allModeRunning = false;
     private Runnable allModeStartRunnable = null;
 
@@ -196,7 +213,10 @@ public class VideoActivity extends AppCompatActivity {
             numPantalla = random.nextInt(TOTAL_SCREENS) + 1; // 1..9
             if (numPantalla == 9) numPantalla = 1;
             Log.d(TAG, "Nuevo valor pantalla (local/random): " + numPantalla);
-            actualizarValor(VideoActivity.this, "pantalla", String.valueOf(numPantalla));
+
+            if (!serverDisabled) {
+                actualizarValor(VideoActivity.this, "pantalla", String.valueOf(numPantalla));
+            }
 
             long delay = (numeroPantalla == 9) ? 300_000L : 30_000L;
             handler.postDelayed(this, delay);
@@ -224,7 +244,7 @@ public class VideoActivity extends AppCompatActivity {
 
     private final Runnable verificarRunnable = new Runnable() {
         @Override public void run() {
-            if (destroyed) return;
+            if (destroyed || serverDisabled) return;
             verificarPantallaYControlarSonido(getApplicationContext());
             handler.postDelayed(this, POLL_MS);
         }
@@ -246,11 +266,20 @@ public class VideoActivity extends AppCompatActivity {
 
         ipFile = new File(getFilesDir(), "ip_manual.txt");
         promptShownFlag = new File(getFilesDir(), "ip_prompt_shown.flag");
+        cacheCompleteFlag = new File(getFilesDir(), CACHE_FLAG_NAME);
+
+        netQueue = Volley.newRequestQueue(getApplicationContext());
+
+        if (cacheCompleteFlag.exists()) {
+            serverDisabled = true;
+            Log.i(TAG, "Modo offline: caché completa detectada. No se harán más llamadas al servidor.");
+        }
 
         String ipGuardada = leerIpGuardada();
         if (ipGuardada != null && !ipGuardada.trim().isEmpty()) {
             ip = ipGuardada.trim();
         }
+        enableImmersiveModeOnce();
         baseUrl = buildVideoBase(ip);
         Log.i(TAG, "Base videos inicial: " + baseUrl);
 
@@ -271,22 +300,38 @@ public class VideoActivity extends AppCompatActivity {
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
         playerView.setKeepScreenOn(true);
         playerView.setOnTouchListener((v, event) -> { gestureDetector.onTouchEvent(event); return true; });
+        // Anti-flicker
+        playerView.setKeepContentOnPlayerReset(true);
+        playerView.setShutterBackgroundColor(Color.BLACK);
+        playerView.setBackgroundColor(Color.BLACK);
 
         enableImmersiveMode();
-        ensureBaseUrlThenStart();
 
-        if (!yaSeMostroDialogoIp()) {
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                if (!isFinishing() && (player == null || !player.isPlaying())) {
-                    showManualIpDialogUnaVez();
-                }
-            }, 5000);
+        if (serverDisabled) {
+            // Arranque directo offline
+            startHandlersAndPlaybackOnce();
+            bootstrapLocalPlaybackIfAvailable();
+        } else {
+            ensureBaseUrlThenStart();
+            if (!yaSeMostroDialogoIp()) {
+                new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                    if (!isFinishing() && (player == null || !player.isPlaying())) {
+                        showManualIpDialogUnaVez();
+                    }
+                }, 5000);
+            }
         }
     }
 
     private void ensureBaseUrlThenStart() {
         new Thread(() -> {
-            if (destroyed) return;
+            if (destroyed || serverDisabled) {
+                runOnUiThread(() -> {
+                    startHandlersAndPlaybackOnce();
+                    bootstrapLocalPlaybackIfAvailable();
+                });
+                return;
+            }
 
             if (checkUrlReachable(baseUrl, 2000)) {
                 Log.i(TAG, "Servidor disponible en IP actual: " + ip);
@@ -322,19 +367,17 @@ public class VideoActivity extends AppCompatActivity {
         if (started || destroyed) return;
         started = true;
         handler.post(cambiarPantalla);
-        long jitter = 500L + random.nextInt(2500);
-        handler.postDelayed(verificarRunnable, jitter);
+        if (!serverDisabled) {
+            long jitter = 500L + random.nextInt(2500);
+            handler.postDelayed(verificarRunnable, jitter);
+        }
     }
 
     private void enableImmersiveMode() {
-        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
-        WindowInsetsControllerCompat insets = ViewCompat.getWindowInsetsController(getWindow().getDecorView());
-        if (insets != null) {
-            insets.hide(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.navigationBars());
-            insets.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-        }
+        enableImmersiveModeOnce();
     }
-    @Override public void onWindowFocusChanged(boolean hasFocus) { super.onWindowFocusChanged(hasFocus); if (hasFocus) enableImmersiveMode(); }
+
+    // @Override public void onWindowFocusChanged(boolean hasFocus) { super.onWindowFocusChanged(hasFocus); if (hasFocus) enableImmersiveMode(); }
 
     private boolean yaSeMostroDialogoIp() { return promptShownFlag.exists(); }
     private void marcarDialogoMostradoUnaVez() {
@@ -409,7 +452,10 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     private void showManualIpDialogAnytime() {
-        if (destroyed) return;
+        if (destroyed || serverDisabled) {
+            Toast.makeText(this, "Modo offline: ya no se usa servidor.", Toast.LENGTH_SHORT).show();
+            return;
+        }
 
         final EditText editText = new EditText(this);
         editText.setInputType(InputType.TYPE_CLASS_PHONE);
@@ -458,6 +504,7 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     private void showManualIpDialogUnaVez() {
+        if (serverDisabled) return;
         marcarDialogoMostradoUnaVez();
         if (destroyed) return;
 
@@ -519,10 +566,10 @@ public class VideoActivity extends AppCompatActivity {
 
     // ======== AUDIO: reglas exactas ========
     private void verificarPantallaYControlarSonido(Context context) {
+        if (serverDisabled) return;
         final String url = controlUrl("get_pantalla.php"); // SIN puerto
         Log.d("PantallaCheck", "GET: " + url);
 
-        RequestQueue queue = Volley.newRequestQueue(context);
         StringRequest request = new StringRequest(
                 Request.Method.GET,
                 url,
@@ -567,7 +614,7 @@ public class VideoActivity extends AppCompatActivity {
                                     }
                                     allModeAutoExitRunnable = null;
                                 };
-                                // ⬇️ Antes usabas ALL_ON_TOTAL_MS (120s). Ahora son 120s de rampa + 120s de sostén.
+                                // 120s de rampa + 120s de sostén
                                 handler.postDelayed(allModeAutoExitRunnable, RAMP_TOTAL_MS + HOLD_ALL_MS);
                             }
 
@@ -594,7 +641,9 @@ public class VideoActivity extends AppCompatActivity {
                     Log.e("PantallaCheck", "HTTP error: " + error);
                     silenciarSonido(context);
                 });
-        queue.add(request);
+        request.setShouldCache(false);
+        request.setRetryPolicy(new DefaultRetryPolicy(1000, 0, 1f));
+        netQueue.add(request);
     }
 
     // Programa el encendido progresivo (según numeroPantalla) y fade-in local para TODOS
@@ -659,9 +708,8 @@ public class VideoActivity extends AppCompatActivity {
 
     private void playVideo(String videoUrl) {
         if (player == null) return;
-        player.stop();
         MediaItem mediaItem = MediaItem.fromUri(Uri.parse(videoUrl));
-        player.setMediaItem(mediaItem);
+        player.setMediaItem(mediaItem, /* resetPosition= */ true);
         player.prepare();
         player.play();
     }
@@ -702,6 +750,9 @@ public class VideoActivity extends AppCompatActivity {
                 }
             });
         }
+
+        // Arranque inmediato si ya hay videos locales
+        bootstrapLocalPlaybackIfAvailable();
     }
 
     private void ensureSystemVolumeNotZero() {
@@ -758,7 +809,7 @@ public class VideoActivity extends AppCompatActivity {
     // =================== Descarga local + reproducción local ===================
 
     private void iniciarDescargaDeCarpetaYLuegoReproducir(String baseUrl) {
-        if (descargasEnCurso) return;
+        if (descargasEnCurso || serverDisabled) return;
         descargasEnCurso = true;
 
         videosDir = new File(getExternalFilesDir(null), "videos_kiosco");
@@ -813,7 +864,7 @@ public class VideoActivity extends AppCompatActivity {
                 int okCount = 0;
 
                 for (int i = 0; i < total; i++) {
-                    if (destroyed) return;
+                    if (destroyed || serverDisabled) return;
 
                     final int indexHuman = i + 1;
                     showProgressToast("Descargando " + indexHuman + "/" + total);
@@ -830,12 +881,12 @@ public class VideoActivity extends AppCompatActivity {
                     showProgressToast("Descarga completada: " + okCount + "/" + total + ". Iniciando reproducción…");
                     runOnUiThread(() -> {
                         if (player != null) {
-                            // Garantiza inicio limpio del primero del catálogo ya ordenado
                             idxLocal = 0;
                             reproducirSiguienteLocal();
                         }
+                        markCacheCompleteAndDisableServer();
                     });
-                }else {
+                } else {
                     showProgressToast("Descarga incompleta: " + okCount + "/" + total + ". Reproduciendo lo disponible…");
                     runOnUiThread(() -> {
                         if (!videosLocales.isEmpty()) {
@@ -843,8 +894,6 @@ public class VideoActivity extends AppCompatActivity {
                             reproducirSiguienteLocal();
                         }
                     });
-                    // (opcional) reintentar descargar lo que falta:
-                    // handler.postDelayed(() -> descargarSecuencial(baseUrl), 10_000);
                 }
 
             } catch (Exception e) {
@@ -857,6 +906,26 @@ public class VideoActivity extends AppCompatActivity {
         }).start();
     }
 
+    private void markCacheCompleteAndDisableServer() {
+        try {
+            if (!cacheCompleteFlag.exists()) {
+                try (FileOutputStream fos = new FileOutputStream(cacheCompleteFlag)) {
+                    fos.write("1".getBytes());
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "No se pudo marcar caché completa", e);
+        }
+        serverDisabled = true;
+        // Apaga cualquier polling/red pendiente
+        handler.removeCallbacks(verificarRunnable);
+        cancelAllMode();
+        cancelAllModeAutoExit();
+        if (netQueue != null) {
+            try { netQueue.stop(); } catch (Exception ignore) {}
+        }
+        Log.i(TAG, "Caché completa. Servidor deshabilitado permanentemente hasta reinstalación/borrado de flag.");
+    }
 
     private void refrescarCatalogoLocal() {
         File[] list = videosDir.listFiles(f ->
@@ -864,15 +933,11 @@ public class VideoActivity extends AppCompatActivity {
 
         videosLocales.clear();
         if (list != null) {
-            // pasamos a lista y ordenamos por nombre (A→Z), ignorando mayúsculas
             Collections.addAll(videosLocales, list);
             Collections.sort(videosLocales, (f1, f2) -> f1.getName().compareToIgnoreCase(f2.getName()));
-
         }
-        // ✅ no barajar
         idxLocal = 0;
     }
-
 
     private boolean descargarSiNoExiste(String urlStr, File dir) {
         HttpURLConnection conn = null;
@@ -942,14 +1007,13 @@ public class VideoActivity extends AppCompatActivity {
         }
 
         if (idxLocal >= videosLocales.size()) {
-            idxLocal = 0; // ✅ vuelve al primero, manteniendo el orden A→Z
+            idxLocal = 0; // vuelve al primero, manteniendo el orden A→Z
         }
 
         File f = videosLocales.get(idxLocal++);
         Uri uri = Uri.fromFile(f);
 
-        player.stop();
-        player.setMediaItem(MediaItem.fromUri(uri));
+        player.setMediaItem(MediaItem.fromUri(uri), /* resetPosition= */ true);
         player.prepare();
         player.play();
     }
@@ -975,6 +1039,10 @@ public class VideoActivity extends AppCompatActivity {
         super.onResume();
         if (player != null && player.getPlaybackState() == Player.STATE_READY && !player.isPlaying()) {
             player.play();
+        }
+        // Si el player está sin media (IDLE o sin items) y hay videos, arranca
+        if (player != null && (player.getPlaybackState() == Player.STATE_IDLE || player.getMediaItemCount() == 0)) {
+            bootstrapLocalPlaybackIfAvailable();
         }
     }
 
@@ -1057,6 +1125,7 @@ public class VideoActivity extends AppCompatActivity {
 
     // ===== HTTP al servidor de control =====
     public void actualizarValor(Context context, String tipo, String valor) {
+        if (serverDisabled) return;
         final String url = controlUrl("update_acceso.php"); // SIN puerto
         Log.d(TAG, "UPDATE POST(JSON): " + url + "  (" + tipo + "=" + valor + ")");
 
@@ -1066,7 +1135,6 @@ public class VideoActivity extends AppCompatActivity {
             body.put("tipo", tipo);
             body.put("valor", valor);
 
-            RequestQueue queue = Volley.newRequestQueue(context);
             JsonObjectRequest jsonReq = new JsonObjectRequest(
                     Request.Method.POST,
                     url,
@@ -1090,7 +1158,9 @@ public class VideoActivity extends AppCompatActivity {
                     return "application/json; charset=UTF-8";
                 }
             };
-            queue.add(jsonReq);
+            jsonReq.setShouldCache(false);
+            jsonReq.setRetryPolicy(new DefaultRetryPolicy(2000, 0, 1f));
+            netQueue.add(jsonReq);
         } catch (JSONException e) {
             Log.e(TAG, "JSON build error", e);
             // fallback directo si hubiera error formateando JSON
@@ -1099,10 +1169,10 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     private void actualizarValorForm(Context context, String tipo, String valor) {
+        if (serverDisabled) return;
         final String url = controlUrl("update_acceso.php"); // SIN puerto
         Log.d(TAG, "UPDATE POST(FORM): " + url + "  (" + tipo + "=" + valor + ")");
 
-        RequestQueue queue = Volley.newRequestQueue(context);
         StringRequest req = new StringRequest(
                 Request.Method.POST,
                 url,
@@ -1126,7 +1196,9 @@ public class VideoActivity extends AppCompatActivity {
                 return "application/x-www-form-urlencoded; charset=UTF-8";
             }
         };
-        queue.add(req);
+        req.setShouldCache(false);
+        req.setRetryPolicy(new DefaultRetryPolicy(2000, 0, 1f));
+        netQueue.add(req);
     }
 
     // (Conservado) Búsqueda en servidor — no usada por defecto
@@ -1164,5 +1236,39 @@ public class VideoActivity extends AppCompatActivity {
                 });
             }
         }).start();
+    }
+
+    private void enableImmersiveModeOnce() {
+        if (immersiveApplied) return;
+        immersiveApplied = true;
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        WindowInsetsControllerCompat insets = ViewCompat.getWindowInsetsController(getWindow().getDecorView());
+        if (insets != null) {
+            insets.hide(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.navigationBars());
+            insets.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        }
+    }
+
+    // ===== Arranque local inmediato si hay videos =====
+    private void bootstrapLocalPlaybackIfAvailable() {
+        if (destroyed || playbackBootstrapped) return;
+
+        if (videosDir == null) {
+            videosDir = new File(getExternalFilesDir(null), "videos_kiosco");
+        }
+        File[] list = (videosDir != null) ? videosDir.listFiles(
+                f -> f.isFile() && f.getName().toLowerCase().matches(".*\\.(mp4|mkv|mov|avi)$")
+        ) : null;
+
+        if (list != null && list.length > 0) {
+            refrescarCatalogoLocal();
+            if (!started) startHandlersAndPlaybackOnce();
+            if (player != null) {
+                idxLocal = 0;
+                reproducirSiguienteLocal();
+                playbackBootstrapped = true;
+                Log.i(TAG, "Playback local bootstrapped: " + videosLocales.size() + " items");
+            }
+        }
     }
 }
