@@ -87,6 +87,14 @@ import androidx.media3.datasource.RawResourceDataSource;
  */
 public class VideoActivity extends AppCompatActivity {
 
+    // Playlist embebida (dentro del APK)
+    private final List<Uri> embeddedPlaylist = new ArrayList<>();
+    private int idxEmbedded = 0;
+
+    // (Opcional) filtrar por prefijo de nombre en raw ("" para no filtrar)
+    private static final String RAW_PREFIX = ""; // ej: "v"
+
+
     private static final String TAG = "VideoActivity";
 
     // ===== Volumen (ExoPlayer) =====
@@ -103,8 +111,8 @@ public class VideoActivity extends AppCompatActivity {
     private boolean immersiveApplied = false;
 
     // ---- Subred / server ----
-    //private static final String SUBRED = "192.168.0.";
-    private static final String SUBRED = "10.203.156.";
+    private static final String SUBRED = "192.168.0.";
+    //private static final String SUBRED = "10.181.164.";
 
 
     // Servidor de VIDEOS (si tus .mp4 están en 8080, mantenlo)
@@ -112,7 +120,7 @@ public class VideoActivity extends AppCompatActivity {
 
     // APIs de control SIN puerto (80)
     private static final String CONTROL_PATH = "";     // "" | "/control" | "control/"
-    private static final String PATH_VIDEOS = "/1/"; // "/Beauty" | "Beauty/"
+    private static final String PATH_VIDEOS = "/9/"; // "/Beauty" | "Beauty/"
 
     // Persistencia (archivos)
     private File ipFile;
@@ -134,7 +142,7 @@ public class VideoActivity extends AppCompatActivity {
     // ---- Pantallas / sonido ----
     private final Random random = new Random();
     private int numPantalla;
-    private final int numeroPantalla = 1;
+    private final int numeroPantalla = 9;
 
     // ---- Estado de ciclo de vida ----
     private volatile boolean destroyed = false;
@@ -1271,4 +1279,11 @@ public class VideoActivity extends AppCompatActivity {
             }
         }
     }
+
+
+
+
+
+
+
 }
