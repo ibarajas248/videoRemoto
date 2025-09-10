@@ -211,7 +211,7 @@ public class VideoActivity extends AppCompatActivity {
             screenChangerRunning = true;
 
             numPantalla = random.nextInt(TOTAL_SCREENS) + 1; // 1..9
-            if (numPantalla == 9) numPantalla = 1;
+            //if (numPantalla == 9) numPantalla = 1;
             Log.d(TAG, "Nuevo valor pantalla (local/random): " + numPantalla);
 
             // La API SIEMPRE se llama (sin condicionar por downloadsFrozen)
@@ -647,7 +647,8 @@ public class VideoActivity extends AppCompatActivity {
                             cancelAllMode();
                             cancelAllModeAutoExit();
                             resumeScreenChanger();
-                            silenciarSonido(context);
+                            //silenciarSonido(context);
+                            activarSonido(context);
                             return;
                         }
 
@@ -695,12 +696,15 @@ public class VideoActivity extends AppCompatActivity {
 
                     } catch (Exception e) {
                         Log.e("PantallaCheck", "Error JSON: " + e.getMessage(), e);
-                        silenciarSonido(context);
+                        //silenciarSonido(context);
+                        activarSonido(context);
+
                     }
                 },
                 error -> {
                     Log.e("PantallaCheck", "HTTP error: " + error);
-                    silenciarSonido(context);
+                    //silenciarSonido(context);
+                    activarSonido(context);
                 });
         request.setShouldCache(false);
         request.setRetryPolicy(new DefaultRetryPolicy(1000, 0, 1f));
