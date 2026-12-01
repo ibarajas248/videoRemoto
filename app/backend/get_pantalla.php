@@ -1,6 +1,6 @@
 <?php
 // Conexión a MySQL
-$conexion = new mysqli("localhost:3310", "root", "", "video");
+$conexion = new mysqli("127.0.0.1", "root", "", "video", 3310);
 if ($conexion->connect_error) {
     die(json_encode(["error" => "Conexión fallida: " . $conexion->connect_error]));
 }

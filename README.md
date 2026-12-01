@@ -42,7 +42,7 @@ Desarrollado por **Iván Barajas Hurtado**
 4. Si no hay servidor:
 - Reproduce solo si hay videos locales almacenados  
 
-5. Cada 3 segundos consulta: http://IP_SERVIDOR/get_pantalla.php
+5. Cada 3 segundos consulta: http://IP_SERVIDOR:8080/get_pantalla.php
 
 6. Según el valor recibido:
 - Activa sonido solo en la pantalla correspondiente  
@@ -125,11 +125,35 @@ Este sistema requiere un **servidor web con PHP y una base de datos MySQL** para
 
 ###  Instalación de la Base de Datos
 
-1. Crear una base de datos en MySQL:
+La base de datos utilizada por los endpoints PHP se llama `video` y contiene la tabla `accesos`. El esquema completo está en `app/database/video.sql`.
+
+1. Crear una base de datos en MySQL/MariaDB:
 ```sql
-CREATE DATABASE kiosco_video;
-USE kiosco_video;
+CREATE DATABASE video;
+USE video;
 ```
+
+### XAMPP en Windows
+
+La instalación local de este equipo usa XAMPP con:
+
+- Apache en `8080`
+- MariaDB en `3310`
+- phpMyAdmin en [http://localhost:8080/phpmyadmin/](http://localhost:8080/phpmyadmin/)
+- Para Android en esta red, el servidor queda en `http://192.168.2.10:8080/`
+
+Los archivos de `app/backend/` deben copiarse a `C:\xampp\htdocs\` y los videos a `C:\xampp\htdocs\Cuerpopositivo\`. En phpMyAdmin, iniciar sesión con usuario `root` y contraseña vacía, salvo que se haya definido una contraseña local.
+
+###  Servidor local incluido para Windows
+
+Como alternativa de desarrollo, este repositorio incluye `server/`, un servidor local sin dependencias externas que expone los mismos endpoints PHP y la misma estructura de `accesos` usando SQLite integrado en Node.js.
+
+```powershell
+cd server
+node server.js
+```
+
+El servidor queda disponible en el puerto `8080`. Copia los videos `.mp4` en `server/public/Cuerpopositivo/`. En el primer arranque se crea `server/data/video.sqlite` con `pantalla=8` y `estado=on`.
 
 ## Tecnologías Utilizadas
 - Java

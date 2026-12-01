@@ -16,17 +16,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.InputFilter;
-import android.text.InputType;
 import android.util.Log;
-import android.view.ViewGroup;
-import android.widget.EditText;
-import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
-import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -55,17 +49,24 @@ import org.jsoup.select.Elements;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.net.Inet4Address;
 import java.net.HttpURLConnection;
+import java.net.NetworkInterface;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 
 /**
  * - Reproduce .mp4 desde almacenamiento local (descargados previamente).
- * - Descubre servidor en LAN; permite IP manual.
+ * - Descubre servidor en LAN y reconecta automáticamente.
  * - Audio: pantalla activa o modo TODOS (v==9) con progresión 2 min + fade-in.
  * - Al terminar los 2 min: auto-salida de TODOS, reanuda cambiador 30s, Pantalla 1 fuerza cambio post-9,
  *   e inmunidad a 9 por 10s para evitar re-entrada inmediata.
@@ -80,14 +81,38 @@ public class VideoActivity extends AppCompatActivity {
     private PlayerView playerView;
 
     // ---- Subred / server ----
-    private static final String SUBRED = "192.168.0.";
-    private static final int PUERTO = 8080;
+    private static final String SUBRED = "192.168.2.";
+    // Se prueban ambos puertos porque XAMPP puede estar configurado en 80 o 8080.
+    private static final int[] PUERTOS = {80, 8080};
+    // IP conocida del computador donde está corriendo XAMPP.
+    private static final String SERVIDOR_IP = "192.168.2.9";
     //private static final String PATH_VIDEOS = "/Aestheticboy/";
-    private static final String PATH_VIDEOS = "/Cuerpopositivo/";
+    private static final String PATH_VIDEOS = "/1/";
 
     // IP y base URL
-    private String ip = "192.168.0.101";
-    private String baseUrl = "http://" + SUBRED + "101:" + PUERTO + PATH_VIDEOS;
+    private String ip = SERVIDOR_IP;
+    private int puertoServidor = PUERTOS[0];
+    private String baseUrl = buildServerUrl(SERVIDOR_IP, PATH_VIDEOS);
+
+    private static final class ServerLocation {
+        final String host;
+        final int port;
+
+        ServerLocation(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+    }
+
+    private static final class VideoListing {
+        final String baseUrl;
+        final List<String> urls;
+
+        VideoListing(String baseUrl, List<String> urls) {
+            this.baseUrl = baseUrl;
+            this.urls = urls;
+        }
+    }
 
     // ---- Timers / polling ----
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -96,7 +121,7 @@ public class VideoActivity extends AppCompatActivity {
     private final Random random = new Random();
     private int numPantalla;
     // Número de ESTA pantalla (1..9)
-    private final int numeroPantalla = 6;
+    private final int numeroPantalla = 1;
 
     // ---- Estado de ciclo de vida ----
     private volatile boolean destroyed = false;
@@ -183,6 +208,39 @@ public class VideoActivity extends AppCompatActivity {
     private int idxLocal = 0;
     private volatile boolean descargasEnCurso = false;
 
+    // ---- Reconexión automática / modo offline ----
+    private volatile boolean servidorConectado = false;
+    private volatile boolean buscandoServidor = false;
+    private int fallosApiConsecutivos = 0;
+    private static final int FALLOS_OFFLINE = 2;
+    private static final long RECONEXION_MS = 10_000L;
+    private static final long OFFLINE_AUDIO_INTERVAL_MS = 180_000L; // 3 minutos
+    private static final long OFFLINE_AUDIO_DURATION_MS = 30_000L;  // 30 segundos
+    private boolean offlineAudioActivo = false;
+    private boolean offlineAudioReproduciendo = false;
+    private Runnable offlineAudioInicioRunnable = null;
+    private Runnable offlineAudioFinRunnable = null;
+    private RequestQueue requestQueue;
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private volatile boolean solicitudWifiEnCurso = false;
+    private final Runnable vigilanciaRedRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed) return;
+
+            if (!hayRedLocal()) {
+                connectToWifiIfNotConnected();
+            } else if (!servidorConectado && !buscandoServidor) {
+                ensureBaseUrlThenStart();
+            }
+            handler.postDelayed(this, 10_000L);
+        }
+    };
+    private final Runnable reconectarRunnable = () -> {
+        if (!destroyed && !servidorConectado) ensureBaseUrlThenStart();
+    };
+
     @OptIn(markerClass = UnstableApi.class)
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -191,6 +249,7 @@ public class VideoActivity extends AppCompatActivity {
         Thread.setDefaultUncaughtExceptionHandler(new CrashHandler(this));
 
         connectToWifiIfNotConnected();
+        registrarVigilanciaRed();
         playerView = findViewById(R.id.playerView);
 
         // Modo kiosco
@@ -201,42 +260,53 @@ public class VideoActivity extends AppCompatActivity {
         enableImmersiveMode();
 
         ensureBaseUrlThenStart();
-
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
-            if (!isFinishing() && (player == null || !player.isPlaying())) {
-                // Si después de 5s no hay reproducción, muestra el diálogo manual
-                showManualIpDialog();
-            }
-        }, 5000);
     }
 
     private void ensureBaseUrlThenStart() {
+        if (destroyed || buscandoServidor) return;
+        buscandoServidor = true;
+
+        // Arranca de inmediato con videos locales mientras se busca o reconecta el servidor.
+        runOnUiThread(() -> {
+            startHandlersAndPlaybackOnce();
+            intentarReproLocalSiHay();
+        });
+
         new Thread(() -> {
-            if (destroyed) return;
+            try {
+                if (destroyed) return;
 
-            if (checkUrlReachable(baseUrl, 2000)) {
-                Log.i(TAG, "Servidor en IP por defecto: " + ip);
-                runOnUiThread(() -> {
-                    startHandlersAndPlaybackOnce();
-                    iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl); // NUEVO
-                });
-                return;
+                ServerLocation foundServer = localizarServidor();
+                if (foundServer != null) {
+                    ip = foundServer.host;
+                    puertoServidor = foundServer.port;
+                    baseUrl = buildServerUrl(ip, PATH_VIDEOS);
+                    servidorConectado = true;
+                    fallosApiConsecutivos = 0;
+                    Log.i(TAG, "Servidor detectado automáticamente: " + ip + ":" + puertoServidor);
+
+                    handler.post(() -> {
+                        detenerAudioOffline(getApplicationContext());
+                        startHandlersAndPlaybackOnce();
+                        iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl);
+                    });
+                } else {
+                    servidorConectado = false;
+                    handler.post(() -> {
+                        iniciarAudioOffline(getApplicationContext());
+                    });
+                    programarReconectar();
+                }
+            } finally {
+                buscandoServidor = false;
             }
-
-            String foundIp = scanForServer(1, 100, 1200);
-            if (foundIp != null) {
-                ip = foundIp;
-                baseUrl = "http://" + ip + ":" + PUERTO + PATH_VIDEOS;
-                Log.i(TAG, "Servidor detectado automáticamente: " + ip);
-                runOnUiThread(() -> {
-                    startHandlersAndPlaybackOnce();
-                    iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl); // NUEVO
-                });
-                return;
-            }
-
-            runOnUiThread(this::showManualIpDialog);
         }).start();
+    }
+
+    private void programarReconectar() {
+        if (destroyed || servidorConectado) return;
+        handler.removeCallbacks(reconectarRunnable);
+        handler.postDelayed(reconectarRunnable, RECONEXION_MS);
     }
 
     private void startHandlersAndPlaybackOnce() {
@@ -274,6 +344,79 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     // Networking helpers
+    private static String buildUrl(String host, int port, String path) {
+        String portPart = (port == 80) ? "" : ":" + port;
+        return "http://" + host + portPart + path;
+    }
+
+    private String buildServerUrl(String host, String path) {
+        return buildUrl(host, puertoServidor, path);
+    }
+
+    private String buildApiUrl(String host, String path) {
+        return buildUrl(host, puertoServidor, path);
+    }
+
+    private boolean hayRedLocal() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return false;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Network network = cm.getActiveNetwork();
+            NetworkCapabilities capabilities = cm.getNetworkCapabilities(network);
+            return capabilities != null && (
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            );
+        }
+
+        NetworkInfo info = cm.getActiveNetworkInfo();
+        return info != null && info.isConnected();
+    }
+
+    @SuppressLint("MissingPermission")
+    private void registrarVigilanciaRed() {
+        connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && connectivityManager != null) {
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    handler.post(() -> {
+                        servidorConectado = false;
+                        fallosApiConsecutivos = 0;
+                        ensureBaseUrlThenStart();
+                    });
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    handler.post(() -> {
+                        servidorConectado = false;
+                        fallosApiConsecutivos = FALLOS_OFFLINE;
+                        marcarServidorDesconectado(getApplicationContext());
+                    });
+                }
+            };
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        }
+
+        handler.post(vigilanciaRedRunnable);
+    }
+
+    private void detenerVigilanciaRed() {
+        handler.removeCallbacks(vigilanciaRedRunnable);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception e) {
+                Log.w(TAG, "No se pudo liberar el observador de red", e);
+            }
+        }
+        networkCallback = null;
+    }
+
     private boolean checkUrlReachable(String url, int timeoutMs) {
         HttpURLConnection conn = null;
         try {
@@ -292,15 +435,28 @@ public class VideoActivity extends AppCompatActivity {
         }
     }
 
+    private synchronized RequestQueue getRequestQueue(Context context) {
+        if (requestQueue == null) {
+            requestQueue = Volley.newRequestQueue(context.getApplicationContext());
+        }
+        return requestQueue;
+    }
+
     @SuppressLint("MissingPermission")
     private void connectToWifiIfNotConnected() {
+        if (solicitudWifiEnCurso) return;
+
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         NetworkInfo an = cm.getActiveNetworkInfo();
 
         if (an != null && an.isConnected() && an.getType() == ConnectivityManager.TYPE_WIFI) {
+            solicitudWifiEnCurso = false;
             Log.i(TAG, "Wi-Fi OK");
             return;
         }
+
+        solicitudWifiEnCurso = true;
+        handler.postDelayed(() -> solicitudWifiEnCurso = false, 30_000L);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             WifiNetworkSpecifier specifier = new WifiNetworkSpecifier.Builder()
@@ -317,6 +473,7 @@ public class VideoActivity extends AppCompatActivity {
             connectivityManager.requestNetwork(request, new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
+                    solicitudWifiEnCurso = false;
                     connectivityManager.bindProcessToNetwork(network);
                     Log.i(TAG, "Conectado a red Ned");
                 }
@@ -336,98 +493,73 @@ public class VideoActivity extends AppCompatActivity {
         }
     }
 
-    private String scanForServer(int start, int end, int timeoutMsPerHost) {
-        for (int i = start; i <= end && !destroyed; i++) {
-            String host = SUBRED + i;
-            String testUrl = "http://" + host + ":" + PUERTO + PATH_VIDEOS;
-            if (checkUrlReachable(testUrl, timeoutMsPerHost)) {
-                return host;
+    private ServerLocation findServerAtHost(String host, int timeoutMs) {
+        for (int port : PUERTOS) {
+            String testUrl = buildUrl(host, port, "/get_pantalla.php");
+            if (checkUrlReachable(testUrl, timeoutMs)) {
+                return new ServerLocation(host, port);
             }
         }
         return null;
     }
 
-    private void showManualIpDialog() {
-        if (destroyed) return;
+    private ServerLocation localizarServidor() {
+        // Primero prueba la IP conocida y luego la subred actual del TV Stick.
+        ServerLocation defaultServer = findServerAtHost(SERVIDOR_IP, 1200);
+        if (defaultServer != null) return defaultServer;
+        return scanForServer(1, 100, 600);
+    }
 
-        final EditText editText = new EditText(this);
-        editText.setInputType(InputType.TYPE_CLASS_PHONE);
-        editText.setHint(SUBRED + "XXX  (solo los últimos 1-3 dígitos)");
-        editText.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});
+    private List<String> obtenerSubredesLocales() {
+        Set<String> prefixes = new LinkedHashSet<>();
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface networkInterface = interfaces.nextElement();
+                if (!networkInterface.isUp() || networkInterface.isLoopback()) continue;
 
-        FrameLayout container = new FrameLayout(this);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        int margin = (int) (16 * getResources().getDisplayMetrics().density);
-        params.leftMargin = margin;
-        params.rightMargin = margin;
-        editText.setLayoutParams(params);
-        container.addView(editText);
+                Enumeration<java.net.InetAddress> addresses = networkInterface.getInetAddresses();
+                while (addresses.hasMoreElements()) {
+                    java.net.InetAddress address = addresses.nextElement();
+                    if (!(address instanceof Inet4Address) || address.isLoopbackAddress()) continue;
 
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Ingresar IP manual")
-                .setMessage("No se encontró el servidor en la red.\nIngresa los últimos dígitos de la IP (1-254). Ej: '50' para " + SUBRED + "50")
-                .setView(container)
-                .setCancelable(false)
-                .setPositiveButton("Probar", null)
-                .setNegativeButton("Cancelar", (d, w) -> {
-                    Toast.makeText(this, "Sin servidor. No se puede reproducir.", Toast.LENGTH_LONG).show();
-                })
-                .create();
-
-        dialog.setOnShowListener(dlg -> {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-                String sufijo = editText.getText().toString().trim();
-                if (sufijo.isEmpty()) {
-                    editText.setError("Ingresa un número (1-254)");
-                    return;
+                    byte[] bytes = address.getAddress();
+                    if (bytes.length == 4) {
+                        prefixes.add((bytes[0] & 0xff) + "." +
+                                (bytes[1] & 0xff) + "." +
+                                (bytes[2] & 0xff) + ".");
+                    }
                 }
-                int n;
-                try {
-                    n = Integer.parseInt(sufijo);
-                } catch (NumberFormatException e) {
-                    editText.setError("Solo números (1-254)");
-                    return;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "No se pudo obtener la subred local", e);
+        }
+
+        // Fallback para redes donde Android no expone la interfaz a tiempo.
+        prefixes.add(SUBRED);
+        return new ArrayList<>(prefixes);
+    }
+
+    private ServerLocation scanForServer(int start, int end, int timeoutMsPerHost) {
+        for (String subnet : obtenerSubredesLocales()) {
+            for (int i = start; i <= end && !destroyed; i++) {
+                String host = subnet + i;
+                // La detección consulta la API, que es el servicio que realmente necesita la app.
+                ServerLocation server = findServerAtHost(host, timeoutMsPerHost);
+                if (server != null) {
+                    return server;
                 }
-                if (n < 1 || n > 254) {
-                    editText.setError("Rango permitido: 1-254");
-                    return;
-                }
-                String host = SUBRED + n;
-                String url = "http://" + host + ":" + PUERTO + PATH_VIDEOS;
-
-                new Thread(() -> {
-                    boolean ok = checkUrlReachable(url, 2000);
-                    runOnUiThread(() -> {
-                        if (ok) {
-                            ip = host;
-                            baseUrl = url;
-                            Toast.makeText(this, "Servidor: " + ip, Toast.LENGTH_SHORT).show();
-                            dialog.dismiss();
-                            startHandlersAndPlaybackOnce();
-                            iniciarDescargaDeCarpetaYLuegoReproducir(baseUrl); // si usas descarga local
-                        } else {
-                            // ⬇️⬇️ CAMBIO: si la IP manual no responde, intenta reproducir lo local
-                            dialog.dismiss(); // cerramos el diálogo porque ya tomamos una decisión
-                            intentarReproLocalSiHay(); // <-- aquí el fallback local SOLO tras IP manual fallida
-                        }
-                    });
-                }).start();
-
-            });
-        });
-
-        dialog.show();
+            }
+        }
+        return null;
     }
 
     // ---- Control de sonido por “pantalla activa” + MODO TODOS ----
     private void verificarPantallaYControlarSonido(Context context) {
-        String url = "http://" + ip + "/get_pantalla.php"; // agrega :PUERTO si aplica
+        String url = buildApiUrl(ip, "/get_pantalla.php");
         Log.d("PantallaCheck", "GET: " + url);
 
-        RequestQueue queue = Volley.newRequestQueue(context);
+        RequestQueue queue = getRequestQueue(context);
         StringRequest request = new StringRequest(
                 Request.Method.GET,
                 url,
@@ -435,6 +567,7 @@ public class VideoActivity extends AppCompatActivity {
                     Log.d("PantallaCheck", "Respuesta: " + response);
                     try {
                         JSONObject json = new JSONObject(response);
+                        marcarServidorConectado(context);
                         String valor = json.optString("valor", null);
                         Log.d("PantallaCheck", "Valor recibido: " + valor);
 
@@ -504,10 +637,84 @@ public class VideoActivity extends AppCompatActivity {
 
                     } catch (Exception e) {
                         Log.e("PantallaCheck", "Error JSON: " + e.getMessage(), e);
+                        marcarServidorDesconectado(context);
                     }
                 },
-                error -> Log.e("PantallaCheck", "HTTP error: " + error));
+                error -> {
+                    Log.e("PantallaCheck", "HTTP error: " + error);
+                    marcarServidorDesconectado(context);
+                });
+        request.setTag(TAG);
         queue.add(request);
+    }
+
+    private void marcarServidorConectado(Context context) {
+        fallosApiConsecutivos = 0;
+        boolean estabaOffline = !servidorConectado;
+        servidorConectado = true;
+        handler.removeCallbacks(reconectarRunnable);
+        detenerAudioOffline(context);
+
+        if (estabaOffline) {
+            Log.i(TAG, "Servidor reconectado automáticamente: " + ip + ":" + puertoServidor);
+        }
+    }
+
+    private void marcarServidorDesconectado(Context context) {
+        fallosApiConsecutivos++;
+        if (fallosApiConsecutivos < FALLOS_OFFLINE) return;
+
+        if (servidorConectado) {
+            Log.w(TAG, "Servidor desconectado. Continúa reproducción local y comienza modo offline.");
+        }
+        servidorConectado = false;
+        silenciarSonido(context);
+        iniciarAudioOffline(context);
+        programarReconectar();
+    }
+
+    private void iniciarAudioOffline(Context context) {
+        if (destroyed || servidorConectado || offlineAudioActivo) return;
+
+        offlineAudioActivo = true;
+        programarSiguienteAudioOffline(context, OFFLINE_AUDIO_INTERVAL_MS);
+        Log.i(TAG, "Modo offline activo: audio durante 30 segundos cada 3 minutos.");
+    }
+
+    private void programarSiguienteAudioOffline(Context context, long delayMs) {
+        if (destroyed || servidorConectado || !offlineAudioActivo) return;
+
+        offlineAudioInicioRunnable = () -> {
+            if (destroyed || servidorConectado || !offlineAudioActivo) return;
+
+            offlineAudioReproduciendo = true;
+            activarSonido(context);
+            offlineAudioFinRunnable = () -> {
+                offlineAudioReproduciendo = false;
+                if (!destroyed && !servidorConectado && offlineAudioActivo) {
+                    silenciarSonido(context);
+                    programarSiguienteAudioOffline(context, OFFLINE_AUDIO_INTERVAL_MS);
+                }
+            };
+            handler.postDelayed(offlineAudioFinRunnable, OFFLINE_AUDIO_DURATION_MS);
+        };
+        handler.postDelayed(offlineAudioInicioRunnable, delayMs);
+    }
+
+    private void detenerAudioOffline(Context context) {
+        offlineAudioActivo = false;
+        if (offlineAudioInicioRunnable != null) {
+            handler.removeCallbacks(offlineAudioInicioRunnable);
+            offlineAudioInicioRunnable = null;
+        }
+        if (offlineAudioFinRunnable != null) {
+            handler.removeCallbacks(offlineAudioFinRunnable);
+            offlineAudioFinRunnable = null;
+        }
+        if (offlineAudioReproduciendo) {
+            offlineAudioReproduciendo = false;
+            silenciarSonido(context);
+        }
     }
 
     // Programa el encendido progresivo (según numeroPantalla) y fade-in local
@@ -591,14 +798,13 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     private void activarSonido(Context context) {
-        Log.d("AUDIO_CONTROL", "Activando sonido (mitad)...");
+        Log.d("AUDIO_CONTROL", "Activando sonido (volumen máximo)...");
         AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         if (am != null) {
             if (fadeRunnable != null) handler.removeCallbacks(fadeRunnable);
             int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            int vol = Math.max(1, max / 2);
             am.setRingerMode(AudioManager.RINGER_MODE_NORMAL);
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, vol, 0);
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0);
         }
     }
 
@@ -652,9 +858,9 @@ public class VideoActivity extends AppCompatActivity {
     }
 
     public void actualizarValor(Context context, String tipo, String valor) {
-        String url = "http://" + ip + "/update_acceso.php"; // agrega :PUERTO si aplica
+        String url = buildApiUrl(ip, "/update_acceso.php");
 
-        RequestQueue queue = Volley.newRequestQueue(context);
+        RequestQueue queue = getRequestQueue(context);
         JSONObject jsonBody = new JSONObject();
         try {
             jsonBody.put("tipo", tipo);
@@ -670,6 +876,7 @@ public class VideoActivity extends AppCompatActivity {
                 response -> Log.d("RESPUESTA", response.toString()),
                 error -> Log.e("ERROR_RESPUESTA", String.valueOf(error))
         );
+        request.setTag(TAG);
         queue.add(request);
     }
 
@@ -694,12 +901,16 @@ public class VideoActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        destroyed = true;
+        detenerVigilanciaRed();
+        if (requestQueue != null) {
+            requestQueue.cancelAll(TAG);
+        }
         handler.removeCallbacksAndMessages(null);
         if (player != null) {
             player.release();
             player = null;
         }
-        destroyed = true;
     }
 
     @Override
@@ -728,6 +939,10 @@ public class VideoActivity extends AppCompatActivity {
                     }
                 }
             });
+
+            if (!servidorConectado) {
+                intentarReproLocalSiHay();
+            }
         }
     }
 
@@ -793,19 +1008,10 @@ public class VideoActivity extends AppCompatActivity {
     private void descargarSecuencial(String baseUrl) {
         new Thread(() -> {
             try {
-                // 1) Obtener listado de .mp4 UNA sola vez
-                Document doc = Jsoup.connect(baseUrl)
-                        .timeout(8000)
-                        .userAgent("Mozilla/5.0")
-                        .get();
-
-                Elements links = doc.select("a[href$=.mp4]");
-                List<String> urls = new ArrayList<>();
-                for (Element link : links) {
-                    String href = link.attr("href");
-                    if (!href.startsWith("http")) href = baseUrl + href;
-                    urls.add(href);
-                }
+                // 1) Obtener el listado probando el puerto detectado y el alternativo.
+                VideoListing listing = cargarListadoVideos();
+                this.baseUrl = listing.baseUrl;
+                List<String> urls = listing.urls;
 
                 if (urls.isEmpty()) {
                     Log.w(TAG, "No hay .mp4 en el servidor");
@@ -827,6 +1033,12 @@ public class VideoActivity extends AppCompatActivity {
                     if (okCount == 1 && (player != null)) {
                         runOnUiThread(this::reproducirSiguienteLocal);
                     }
+                }
+
+                // Solo limpia archivos antiguos cuando todos los videos remotos
+                // fueron confirmados; así una falla temporal no borra la caché útil.
+                if (okCount == urls.size()) {
+                    limpiarVideosObsoletos(urls);
                 }
 
                 // 3) Construir catálogo local completo
@@ -857,6 +1069,90 @@ public class VideoActivity extends AppCompatActivity {
                 descargasEnCurso = false;
             }
         }).start();
+    }
+
+    private VideoListing cargarListadoVideos() throws Exception {
+        List<Integer> puertos = new ArrayList<>();
+        puertos.add(puertoServidor);
+        for (int port : PUERTOS) {
+            if (!puertos.contains(port)) puertos.add(port);
+        }
+
+        Exception ultimoError = null;
+        for (int port : puertos) {
+            String candidateBaseUrl = buildUrl(ip, port, PATH_VIDEOS);
+            try {
+                Document doc = Jsoup.connect(candidateBaseUrl)
+                        .timeout(8000)
+                        .userAgent("Mozilla/5.0")
+                        .get();
+
+                List<String> urls = new ArrayList<>();
+                for (Element link : doc.select("a[href]")) {
+                    String href = link.absUrl("href");
+                    if (href.isEmpty()) href = link.attr("href");
+                    if (href.isEmpty()) continue;
+
+                    String lowerHref = href.toLowerCase();
+                    int queryStart = lowerHref.indexOf('?');
+                    if (queryStart >= 0) lowerHref = lowerHref.substring(0, queryStart);
+                    if (!lowerHref.endsWith(".mp4")) continue;
+
+                    if (!href.startsWith("http")) {
+                        href = candidateBaseUrl + href;
+                    }
+                    urls.add(href);
+                }
+
+                if (!urls.isEmpty()) {
+                    Log.i(TAG, "Listado de videos encontrado en " + candidateBaseUrl + " (" + urls.size() + ")");
+                    return new VideoListing(candidateBaseUrl, urls);
+                }
+                ultimoError = new IOException("La carpeta no contiene enlaces MP4: " + candidateBaseUrl);
+            } catch (Exception e) {
+                ultimoError = e;
+                Log.w(TAG, "No se pudo leer " + candidateBaseUrl + ": " + e.getMessage());
+            }
+        }
+
+        if (ultimoError != null) throw ultimoError;
+        throw new IOException("No se pudo encontrar la carpeta de videos");
+    }
+
+    private void limpiarVideosObsoletos(List<String> urlsRemotas) {
+        if (videosDir == null) return;
+
+        Set<String> nombresRemotos = new HashSet<>();
+        for (String url : urlsRemotas) {
+            String nombre = Uri.parse(url).getLastPathSegment();
+            if (nombre != null && !nombre.trim().isEmpty()) {
+                nombresRemotos.add(nombre.toLowerCase());
+            }
+        }
+
+        File[] archivosLocales = videosDir.listFiles(file ->
+                file.isFile() && file.getName().toLowerCase().matches(".*\\.(mp4|mkv|mov|avi)$")
+        );
+        if (archivosLocales == null) return;
+
+        for (File archivo : archivosLocales) {
+            String nombreLocal = archivo.getName().toLowerCase();
+            if (!nombresRemotos.contains(nombreLocal) && !esArchivoEnReproduccion(archivo)) {
+                if (archivo.delete()) {
+                    Log.i(TAG, "Eliminado video obsoleto: " + archivo.getName());
+                }
+            }
+        }
+    }
+
+    private boolean esArchivoEnReproduccion(File archivo) {
+        if (player == null || player.getCurrentMediaItem() == null ||
+                player.getCurrentMediaItem().localConfiguration == null) {
+            return false;
+        }
+
+        String path = player.getCurrentMediaItem().localConfiguration.uri.getPath();
+        return path != null && new File(path).getAbsolutePath().equals(archivo.getAbsolutePath());
     }
 
     private void refrescarCatalogoLocal() {
@@ -968,10 +1264,9 @@ public class VideoActivity extends AppCompatActivity {
             refrescarCatalogoLocal();
             startHandlersAndPlaybackOnce();   // no hace nada si ya estaba iniciado
             reproducirSiguienteLocal();
-
-            Toast.makeText(this, "Sin servidor. Reproduciendo videos guardados.", Toast.LENGTH_LONG).show();
+            Log.i(TAG, "Sin servidor. Reproduciendo videos guardados.");
         } else {
-            Toast.makeText(this, "No se encontró servidor ni videos locales.", Toast.LENGTH_LONG).show();
+            Log.w(TAG, "No se encontró servidor ni videos locales.");
         }
     }
 
